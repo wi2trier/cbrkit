@@ -438,7 +438,8 @@ def test_pgvector_reconcile_replaces_columns_as_declared() -> None:
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    from cbrkit.indexable import Pgvector
+    from cbrkit.indexable import HALFVEC, PGVECTOR, Pgvector
+    from cbrkit.indexable._pgvector import _recastable
 
     storage = Pgvector[str, str](
         create_async_engine("sqlite+aiosqlite://"),
@@ -470,6 +471,11 @@ def test_pgvector_reconcile_replaces_columns_as_declared() -> None:
         ),
         "COMMENT ON COLUMN cases.vector IS 'm'",
     ]
+    assert storage._recast(columns.vector, dialect) == (
+        "ALTER TABLE cases ALTER COLUMN vector TYPE VECTOR(3) USING vector::VECTOR(3)"
+    )
+    assert _recastable(HALFVEC(3), PGVECTOR(3))
+    assert not _recastable(HALFVEC(3), PGVECTOR(4))
 
 
 def test_sqlite_vec_uuid_keys_and_native_where() -> None:

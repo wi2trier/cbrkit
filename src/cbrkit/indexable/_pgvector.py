@@ -39,6 +39,17 @@ _PG_VECTOR_TYPES: Mapping[Literal["float32", "halfvec"], tuple[str, Any]] = {
 }
 
 
+def _recastable(live: Any, declared: Any) -> bool:
+    """Whether the dense vectors of a column of type `live` cast to `declared`, both of one dimension and only their precision apart."""
+    dense = tuple(column_type for _, column_type in _PG_VECTOR_TYPES.values())
+
+    return (
+        isinstance(live, dense)
+        and isinstance(declared, dense)
+        and live.dim == declared.dim
+    )
+
+
 @dataclass(slots=True, frozen=True)
 class _PGMetric:
     """Per-metric pgvector configuration."""
@@ -392,8 +403,8 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
     async def reconcile(self, fingerprint: str, /) -> bool:
         """Fit the index columns of the table to their declaration and rebuild the vectors if what made them changed.
 
-        A vector column of another type than declared, such as of another dimension, is swapped for an empty nullable one,
-        since vectors cannot be cast across dimensions,
+        A vector column of another precision than declared but of the same dimension is cast in place, keeping its vectors,
+        one of another dimension is swapped for an empty nullable one, since vectors cannot be cast across dimensions,
         and a generated `TSVECTOR` column of another expression, such as of other configurations,
         is created again, which PostgreSQL fills from the text.
         The vectors are rebuilt if their column was swapped or carries another fingerprint as its comment,
@@ -420,6 +431,10 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                 return False
 
             if await conn.run_sync(self._fit_vector, fingerprint):
+                # Restores the indexes a cast dropped.
+                for index in self._system_indexes(self.vector_column):
+                    await conn.run_sync(index.create, checkfirst=True)
+
                 return False
 
             for index in self._system_indexes(self.vector_column):
@@ -455,8 +470,21 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             self._alteration(dialect, f"ADD COLUMN {added}"),
         )
 
+    def _recast(self, column: sa.Column[Any], dialect: sa.Dialect) -> str:
+        """The statement that casts the vectors of a column to its declared type in place, see `_fit_vector`."""
+        name = dialect.identifier_preparer.format_column(column)
+        declared = column.type.compile(dialect=dialect)
+
+        return self._alteration(
+            dialect, f"ALTER COLUMN {name} TYPE {declared} USING {name}::{declared}"
+        )
+
     def _fit_vector(self, conn: sa.Connection, fingerprint: str) -> bool:
-        """Swap a vector column of another type for an empty nullable one, returning whether it holds the vectors of the fingerprint."""
+        """Fit the vector column to its declared type, returning whether it holds the vectors of the fingerprint.
+
+        One of another precision but the same dimension is cast in place without the indexes, which `reconcile` creates again,
+        and any other is swapped for an empty nullable one.
+        """
         declared = self._table.c[self.vector_column]
         live = {
             column["name"]: column
@@ -471,8 +499,18 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                 "Use the existing column name or migrate the table."
             )
 
+        held = not live["nullable"] and live.get("comment") == fingerprint
+
         if live["type"].compile(conn.dialect) == declared.type.compile(conn.dialect):
-            return not live["nullable"] and live.get("comment") == fingerprint
+            return held
+
+        if _recastable(live["type"], declared.type):
+            for index in self._system_indexes(self.vector_column):
+                index.drop(conn, checkfirst=True)
+
+            conn.execute(sa.text(self._recast(declared, conn.dialect)))
+
+            return held
 
         self._replace_column(conn, self._detached_column(declared, nullable=True))
 
