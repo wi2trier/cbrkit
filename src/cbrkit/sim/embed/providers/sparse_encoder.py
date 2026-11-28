@@ -61,14 +61,14 @@ class SparseEncoder(EmbeddingFunc[str, SparseVector]):
         # Convert 2D sparse COO tensor to list of {token_id: weight}
         coalesced = embeddings.coalesce()
         indices = coalesced.indices()  # [2, nnz]
-        values = coalesced.values()  # [nnz]
+        weights = coalesced.values()  # [nnz]
 
-        result: list[SparseVector] = [{} for _ in range(len(values))]
+        result: list[SparseVector] = [{} for _ in values]
 
         for idx in range(indices.shape[1]):
             row = int(indices[0, idx])
             col = int(indices[1, idx])
-            val = float(values[idx])
+            val = float(weights[idx])
             if val != 0.0:
                 result[row][col] = val
 
