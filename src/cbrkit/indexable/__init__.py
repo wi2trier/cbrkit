@@ -82,7 +82,7 @@ if TYPE_CHECKING:
         Sparse,
         default_search,
     )
-    from ._sqlalchemy import SQLAlchemy, StorageScope, Unscoped, reflect
+    from ._sqlalchemy import Prepared, SQLAlchemy, StorageScope, Unscoped, reflect
     from ._sqlite_vec import SQLiteVec, SQLiteVecRetriever
     from ._zvec import Zvec, ZvecRetriever
 
@@ -98,6 +98,7 @@ __all__ = [
     "LanceDBRetriever",
     "Pgvector",
     "PgvectorRetriever",
+    "Prepared",
     "SQLAlchemy",
     "SQLiteVec",
     "SQLiteVecRetriever",

@@ -203,6 +203,43 @@ def test_sqlalchemy_populates_system_columns_outside_transactions() -> None:
     assert held_while_populating == [1, 0, 0, 0]
 
 
+def test_sqlalchemy_writes_prepared_rows_in_the_transaction_of_the_caller() -> None:
+    """A write of prepared rows commits or rolls back with the transaction it joins."""
+    pytest.importorskip("aiosqlite")
+
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from cbrkit.indexable import SQLAlchemy
+
+    async def main() -> dict[str, str]:
+        engine = create_async_engine(
+            "sqlite+aiosqlite://", connect_args={"autocommit": False}
+        )
+        storage = SQLAlchemy[str, str](
+            engine, value_column="text", scope=Unscoped.TABLE
+        )
+        await storage.create()
+        prepared = await storage.prepare({"a": "alpha"})
+
+        with pytest.raises(RuntimeError):
+            async with engine.begin() as conn:
+                await storage.replace_where(sa.true(), prepared, conn=conn)
+                raise RuntimeError
+
+        assert await storage.get_index() == {}
+
+        async with engine.begin() as conn:
+            await storage.replace_where(sa.true(), prepared, conn=conn)
+
+        index = dict(await storage.get_index())
+        await engine.dispose()
+
+        return index
+
+    assert asyncio.run(main()) == {"a": "alpha"}
+
+
 def test_sqlite_vec_host_table_reindex(tmp_path: Path) -> None:
     """Shadows are cbrkit-owned even when the data table is the host's.
 
@@ -611,6 +648,57 @@ def test_sqlalchemy_scope_restricts_reads_and_writes() -> None:
         await engine.dispose()
 
     asyncio.run(main())
+
+
+def test_sqlalchemy_refused_write_leaves_the_transaction_of_the_caller() -> None:
+    """A refused replacement in the transaction of the caller deletes and inserts nothing, even if the caller commits."""
+    pytest.importorskip("aiosqlite")
+
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from cbrkit.errors import Refused
+    from cbrkit.indexable import SQLAlchemy
+
+    table = sa.Table(
+        "cases",
+        sa.MetaData(),
+        sa.Column("key", sa.Text, primary_key=True),
+        sa.Column(
+            "owner",
+            sa.Text,
+            default=lambda ctx: ctx.get_current_parameters()["key"].split(":")[0],
+        ),
+        sa.Column("text", sa.Text),
+    )
+
+    async def main() -> int:
+        engine = create_async_engine(
+            "sqlite+aiosqlite://", connect_args={"autocommit": False}
+        )
+        alice = SQLAlchemy[str, str](
+            engine, table=table, value_column="text", scope=table.c.owner == "alice"
+        )
+
+        async with engine.begin() as conn:
+            await conn.run_sync(table.create)
+
+        await alice.put_index({"alice:0": "red car"})
+
+        async with engine.begin() as conn:
+            with pytest.raises(Refused):
+                await alice.replace_where(sa.true(), {"bob:0": "stolen"}, conn=conn)
+
+        assert await alice.get_index() == {"alice:0": "red car"}
+
+        async with engine.connect() as conn:
+            count = await conn.scalar(sa.select(sa.func.count()).select_from(table))
+
+        await engine.dispose()
+
+        return count or 0
+
+    assert asyncio.run(main()) == 1
 
 
 def test_sqlalchemy_upsert_keeps_unwritten_columns_and_applies_onupdate() -> None:

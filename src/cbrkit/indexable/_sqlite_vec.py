@@ -501,7 +501,7 @@ class SQLiteVecRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, SQLiteVec[K, 
 
     Several retrievers can share one storage to search it with different settings.
     The casebase of a result holds the text column, read full rows from the storage.
-    The queries of one call run sequentially on a single connection.
+    The statements of one call run concurrently, see `SQLAlchemyVectorRetriever`.
     Since `vec0` selects its candidates before the `where` filter and the `scope` of the storage,
     a filtered dense search fetches `oversample` times the limit.
     """

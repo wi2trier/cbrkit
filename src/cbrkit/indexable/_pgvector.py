@@ -314,6 +314,42 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                 embedder, rows, self.value_column, self.vector_column, np.asarray
             )
 
+    @override
+    async def _reuse_system_columns(
+        self, rows: list[dict[str, Any]], where: sa.ColumnElement[bool]
+    ) -> list[dict[str, Any]]:
+        """Copy the embedding of the rows matching `where` into the `rows` of the same text, returning the rest to embed.
+
+        An embedding is a function of its text alone, since `reconcile` rebuilds them all once what makes them changed.
+        """
+        if not has_dense(self.index_type):
+            return rows
+
+        assert self.value_column is not None
+        text, vector = (
+            self._table.c[self.value_column],
+            self._table.c[self.vector_column],
+        )
+
+        values = list({row[self.value_column] for row in rows})
+        stmt = sa.select(text, vector).where(
+            self._scoped(where),
+            text == sa.any_(sa.bindparam("values", values, type_=ARRAY(text.type))),
+        )
+
+        async with self.engine.connect() as conn:
+            held = dict((await conn.execute(stmt)).tuples())
+
+        pending: list[dict[str, Any]] = []
+
+        for row in rows:
+            if (embedding := held.get(row[self.value_column])) is None:
+                pending.append(row)
+            else:
+                row[self.vector_column] = embedding
+
+        return pending
+
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
         """Match `keys` through `= ANY(:keys)`, one array parameter for any count."""
         if not keys:
@@ -529,8 +565,15 @@ class PgvectorRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, Pgvector[K, An
 
     Several retrievers can share one storage to search it with different settings.
     The casebase of a result holds the text column, read full rows from the storage.
-    The queries of one call run sequentially on a single connection.
+    The statements of one call run concurrently, see `SQLAlchemyVectorRetriever`.
+    Every search scans the HNSW index iteratively (pgvector 0.8), since a filtered scan
+    otherwise filters only the `hnsw.ef_search` nearest rows and returns fewer than its limit,
+    and in `strict_order`, since the results stay in distance order, so the `LIMIT` of the statement keeps the nearest rows.
     """
+
+    @override
+    async def _configure(self, conn: AsyncConnection) -> None:
+        await conn.execute(sa.text("SET LOCAL hnsw.iterative_scan = strict_order"))
 
     @override
     def _dense_stmt(self, qvec: NumpyArray, k: int | None) -> sa.Select[Any, Any, Any]:

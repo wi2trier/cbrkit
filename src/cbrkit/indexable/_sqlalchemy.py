@@ -102,6 +102,13 @@ type StorageScope = sa.ColumnElement[bool] | Unscoped
 
 
 @dataclass(slots=True, frozen=True)
+class Prepared:
+    """Rows encoded with their index columns populated ahead of their write, see `SQLAlchemy.prepare`."""
+
+    rows: list[dict[str, Any]]
+
+
+@dataclass(slots=True, frozen=True)
 class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
     FilterableIndex[K, V, sa.ColumnElement[bool]], Storage[K, V]
 ):
@@ -133,6 +140,11 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
     The system columns of a subclass come from `_system_columns`,
     are hidden from reads by `_system_column_names`, and are populated on write
     by `_populate_system_columns`, which runs outside the write transaction, see `_write_transaction`.
+    Every write takes a `conn` to join the transaction of the host in a savepoint, which the host then commits,
+    so its rows land atomically with the host's own, and `replace_where` takes rows that `prepare`
+    populated ahead, so neither that transaction nor a lock of the host waits for an embedder.
+    The savepoint needs a driver that begins the transaction of the host itself,
+    which for SQLite is `create_async_engine(..., connect_args={"autocommit": False})`.
     A subclass whose index `reindex` rebuilds sets `_reindexed`, clears the index with `_clear_index`, and writes it with `_write_index`.
 
     Args:
@@ -506,21 +518,57 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
             if c.name != self.key and c.name not in system
         ]
 
-    async def _build_rows(self, data: Casebase[K, V]) -> list[dict[str, Any]]:
-        """Build insert rows and populate their system columns, such as the embeddings of pgvector."""
+    async def _build_rows(
+        self, data: Casebase[K, V], reuse: sa.ColumnElement[bool] | None = None
+    ) -> list[dict[str, Any]]:
+        """Build insert rows and populate their system columns, such as the embeddings of pgvector, see `prepare` for `reuse`."""
         codec = self._codec
         rows: list[dict[str, Any]] = []
         for k, v in data.items():
             payload = codec.encode(v)
             payload[self.key] = k
             rows.append(payload)
-        await self._populate_system_columns(rows)
+
+        if (
+            pending := rows
+            if reuse is None
+            else await self._reuse_system_columns(rows, reuse)
+        ):
+            await self._populate_system_columns(pending)
 
         return rows
 
+    async def _reuse_system_columns(
+        self, rows: list[dict[str, Any]], where: sa.ColumnElement[bool]
+    ) -> list[dict[str, Any]]:
+        """Copy the system columns of the rows matching `where` into the `rows` of the same value, returning the rest.
+
+        Reuses nothing by default.
+        """
+        _ = where
+
+        return rows
+
+    async def prepare(
+        self,
+        data: Casebase[K, V],
+        /,
+        *,
+        reuse: sa.ColumnElement[bool] | None = None,
+    ) -> Prepared:
+        """Encode `data` and populate its index columns, such as embedding it, outside any transaction.
+
+        A write of the result then holds its transaction, and any lock of the caller, only for the write itself.
+        With `reuse`, a row whose value a row matching it already holds takes that row's index columns,
+        such as the embedding of a chunk a document still has, instead of populating them again.
+        """
+        return Prepared(await self._build_rows(data, reuse) if data else [])
+
     @asynccontextmanager
     async def _write_transaction(
-        self, data: Casebase[K, V] | None = None
+        self,
+        data: Casebase[K, V] | Prepared | None = None,
+        conn: AsyncConnection | None = None,
     ) -> AsyncGenerator[tuple[AsyncConnection, list[dict[str, Any]]]]:
         """Open a write transaction with the schema resolved and `data` encoded.
 
@@ -538,11 +586,20 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         Callers whose rows are a diff against the current contents pass no
         `data` and build inside the block, so that the read and the write share
         one transaction (see `put_index`).
+        A `conn` joins the transaction of the caller in a savepoint instead of opening one,
+        so a write that raises, such as one refused for its scope, leaves that transaction as it was.
         """
-        rows = await self._build_rows(data) if data else []
+        if isinstance(data, Prepared):
+            rows = data.rows
+        else:
+            rows = await self._build_rows(data) if data else []
 
-        async with self.engine.begin() as conn:
-            yield conn, rows
+        if conn is None:
+            async with self.engine.begin() as tx:
+                yield tx, rows
+        else:
+            async with conn.begin_nested():
+                yield conn, rows
 
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
         """Predicates matching `keys`, split to stay under the parameter cap.
@@ -654,25 +711,27 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
 
             return await self._read_all(conn)
 
-    async def put_index(self, data: Casebase[K, V], /) -> None:
-        """Synchronize the table with `data` (in-place, no truncate).
+    async def put_index(
+        self, data: Casebase[K, V], /, *, conn: AsyncConnection | None = None
+    ) -> None:
+        """Synchronize the table with `data` (in-place, no truncate), in the transaction of `conn` if given.
 
         The rows are built `inside` the transaction that read the existing ones,
         since they are the diff against what the table currently holds: reading
         in one transaction and writing the diff in another would silently
         overwrite a concurrent writer in between.
         """
-        async with self._write_transaction() as (conn, _):
+        async with self._write_transaction(conn=conn) as (tx, _):
             if not data:
-                await self._delete(conn)
+                await self._delete(tx)
                 return
 
-            existing = await self._read_all(conn)
+            existing = await self._read_all(tx)
             stale_keys, changed = compute_index_diff(existing, data)
             if stale_keys:
-                await self._execute_delete_in(conn, stale_keys)
+                await self._execute_delete_in(tx, stale_keys)
             if changed:
-                await self._write(conn, await self._build_rows(changed))
+                await self._write(tx, await self._build_rows(changed))
 
     async def patch_index(
         self,
@@ -682,8 +741,9 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         *,
         insert: Casebase[K, V] | None = None,
         expected: Casebase[K, V] | None = None,
+        conn: AsyncConnection | None = None,
     ) -> list[K]:
-        """Insert, replace, delete, and add cases in one transaction, see `cbrkit.typing.Storage`.
+        """Insert, replace, delete, and add cases in one transaction, that of `conn` if given, see `cbrkit.typing.Storage`.
 
         Integer keys continue after the largest key read in the same transaction,
         and the expected and inserted cases are compared with the rows read in it,
@@ -698,21 +758,21 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         placeholders = cast(Casebase[K, V], dict(enumerate(add)))
         added = await self._build_rows(placeholders) if add else []
 
-        async with self._write_transaction(written) as (conn, rows):
+        async with self._write_transaction(written, conn) as (tx, rows):
             if expected is not None or insert:
-                await self._lock_writers(conn)
+                await self._lock_writers(tx)
             if expected is not None:
-                check_expected(await self._read_all(conn), expected)
+                check_expected(await self._read_all(tx), expected)
             if insert:
-                await self._check_absent(conn, list(insert))
+                await self._check_absent(tx, list(insert))
 
-            keys = await self._allocate_keys(conn, len(added), written)
+            keys = await self._allocate_keys(tx, len(added), written)
             for row, key in zip(added, keys, strict=True):
                 row[self.key] = key
             if delete_keys:
-                await self._execute_delete_in(conn, delete_keys)
+                await self._execute_delete_in(tx, delete_keys)
             if rows or added:
-                await self._write(conn, [*rows, *added])
+                await self._write(tx, [*rows, *added])
 
         return keys
 
@@ -769,27 +829,41 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
 
             return await self._read_all(conn, where)
 
-    async def delete_where(self, where: sa.ColumnElement[bool], /) -> Collection[K]:
-        async with self._write_transaction() as (conn, _):
-            keys = await self._keys_where(conn, where)
+    async def delete_where(
+        self,
+        where: sa.ColumnElement[bool],
+        /,
+        *,
+        conn: AsyncConnection | None = None,
+    ) -> Collection[K]:
+        """Delete the rows matched by `where`, in the transaction of `conn` if given."""
+        async with self._write_transaction(conn=conn) as (tx, _):
+            keys = await self._keys_where(tx, where)
             if keys:
-                await self._delete(conn, where)
+                await self._delete(tx, where)
 
         return keys
 
     async def replace_where(
-        self, where: sa.ColumnElement[bool], data: Casebase[K, V], /
+        self,
+        where: sa.ColumnElement[bool],
+        data: Casebase[K, V] | Prepared,
+        /,
+        *,
+        conn: AsyncConnection | None = None,
     ) -> Collection[K]:
-        """Atomically replace the rows matched by `where` with `data`.
+        """Atomically replace the rows matched by `where` with `data`, which `prepare` may have encoded ahead.
 
+        A `conn` writes in a savepoint of the transaction of the caller, which then commits it,
+        while a refused replacement leaves that transaction as it was.
         Callers must serialize concurrent replacements of the same predicate.
         """
-        async with self._write_transaction(data) as (conn, rows):
-            old_keys = await self._keys_where(conn, where)
+        async with self._write_transaction(data, conn) as (tx, rows):
+            old_keys = await self._keys_where(tx, where)
             if old_keys:
-                await self._delete(conn, where)
+                await self._delete(tx, where)
             if rows:
-                await self._write(conn, rows)
+                await self._write(tx, rows)
 
         return old_keys
 
@@ -919,6 +993,7 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
 
 
 __all__ = [
+    "Prepared",
     "SQLAlchemy",
     "build_indexable_table",
     "reflect",
