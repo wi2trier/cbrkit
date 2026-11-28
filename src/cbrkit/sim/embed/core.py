@@ -436,10 +436,12 @@ class EmbeddingCache[E](EmbeddingFunc[str, E]):
     @property
     def queries(self) -> EmbeddingFunc[str, E]:
         """The cache of the queries, which keeps them in memory beside the store."""
-        if isinstance(self.store, Scratch):
+        queries = for_queries(self.embedder)
+
+        # A cache over a scratch store keeps new texts in memory already.
+        if queries is self.embedder and isinstance(self.store, Scratch):
             return self
 
-        queries = for_queries(self.embedder)
         # Queries embedded otherwise than documents never read their vectors.
         base = self.store if queries is self.embedder else {}
 

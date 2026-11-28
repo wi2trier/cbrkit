@@ -297,6 +297,15 @@ def test_queries_embed_by_input_type_and_prefix_beside_the_document_store():
     assert sent == [("document", "a"), ("query", "Query: a")]
     assert list(store) == ["a"]
 
+    # Over a scratch store, the document of the store is no vector of the query either.
+    sent.clear()
+    scratch = cbrkit.sim.embed.EmbeddingCache(
+        embedder=embed, store=cbrkit.sim.embed.Scratch(store)
+    )
+    asyncio.run(cbrkit.sim.embed.for_queries(scratch)(["a", "b"]))
+
+    assert sent == [("query", "Query: a"), ("query", "Query: b")]
+
 
 def test_csv_rewrite_keeps_old_rows_beside_new_ones(tmp_path):
     path = tmp_path / "cases.csv"
