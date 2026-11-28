@@ -119,6 +119,20 @@ def test_http_reranker_parses_results() -> None:
     }
 
 
+def test_http_reranker_sends_its_instruction() -> None:
+    """The instruction of an instruction-aware model is sent with the request."""
+    _, requests = _run_http_reranker(
+        {"results": [{"index": 0, "relevance_score": 0.5}]},
+        [({"a": "doc a"}, "query")],
+        model="rerank-x",
+        url="https://reranker.test/rerank",
+        instruction="Find answers",
+    )
+
+    body = cast(dict[str, Any], json.loads(requests[0].content))
+    assert body["instruction"] == "Find answers"
+
+
 def test_http_reranker_sends_api_key_and_headers() -> None:
     """``api_key`` becomes a bearer header alongside any ``extra_headers``."""
     _, requests = _run_http_reranker(

@@ -1,25 +1,26 @@
 """Cross-encoder rerank model of sentence-transformers."""
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from functools import partial
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import sentence_transformers
 
-from ...helpers import lazy
+from ..._util import load_model
 from ...typing import RerankFunc
 
 
-def _load(
-    model: sentence_transformers.CrossEncoder | str, device: str | None
-) -> Callable[..., Any]:
-    return (
-        sentence_transformers.CrossEncoder(model, device=device)
-        if isinstance(model, str)
-        else model
-    ).predict
+def _predict(
+    model: sentence_transformers.CrossEncoder | str,
+    device: str | None,
+    pairs: list[tuple[str, str]],
+    /,
+    **kwargs: Any,
+) -> Any:
+    return load_model(sentence_transformers.CrossEncoder, model, device).predict(
+        pairs, **kwargs
+    )
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -30,6 +31,7 @@ class CrossEncoder(RerankFunc):
     markedly more accurate for re-ranking a retrieved candidate set than a
     bi-encoder that embeds query and documents independently.
     The weights of a model given by name are loaded on the first call,
+    once per process for every instance on the same device,
     and the pairs are scored in a worker thread.
     Every document is scored, since the model scores them independently, so the limit of a call is ignored.
 
@@ -38,24 +40,23 @@ class CrossEncoder(RerankFunc):
             or a `CrossEncoder` instance.
         batch_size: Number of pairs scored per forward pass.
         device: Device of a model given by name, such as `"cpu"`, detected if None.
+        instruction: Task instruction of an instruction-aware model, its own if None, as `HTTP` sends it.
     """
 
     model: sentence_transformers.CrossEncoder | str
     batch_size: int = 32
     device: str | None = None
-    _predict: Callable[..., Any] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "_predict", lazy(partial(_load, self.model, self.device))
-        )
+    instruction: str | None = None
 
     async def __call__(
         self, query: str, documents: Sequence[str], /, limit: int | None = None
     ) -> Mapping[int, float]:
         scores = await asyncio.to_thread(
-            self._predict,
+            _predict,
+            self.model,
+            self.device,
             [(query, document) for document in documents],
+            prompt=self.instruction,
             batch_size=self.batch_size,
         )
 

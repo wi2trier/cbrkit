@@ -14,6 +14,7 @@ class _RerankRequest(BaseModel):
     query: str
     documents: list[str]
     top_n: int | None = None
+    instruction: str | None = None
 
 
 class _RerankResult(BaseModel):
@@ -29,8 +30,9 @@ class _RerankResponse(BaseModel):
 class HTTP(RerankFunc):
     """Rerank model behind an HTTP `/rerank` endpoint, the scores of `Rerank`.
 
-    The endpoint receives `{"model", "query", "documents", "top_n"}` and returns
-    `{"results": [{"index", "relevance_score"}]}`, where `top_n` is the limit of the call, all documents if None.
+    The endpoint receives `{"model", "query", "documents", "top_n", "instruction"}` and returns
+    `{"results": [{"index", "relevance_score"}]}`, where `top_n` is the limit of the call, all documents if None,
+    and the instruction is sent only if set, as vLLM reads it.
 
     Args:
         model: Name of the reranker model served by the endpoint.
@@ -43,6 +45,8 @@ class HTTP(RerankFunc):
             from `repr` so the secret is not leaked when printing instances.
         extra_headers: Optional extra headers sent with every request.
             `api_key` takes precedence over an `Authorization` entry here.
+        instruction: Task instruction of an instruction-aware model, such as Qwen3-Reranker,
+            its own if None, as `CrossEncoder` applies it.
     """
 
     model: str
@@ -50,6 +54,7 @@ class HTTP(RerankFunc):
     client: httpx2.AsyncClient = field(repr=False, compare=False)
     api_key: str | None = field(default=None, repr=False)
     extra_headers: Mapping[str, str] | None = None
+    instruction: str | None = None
 
     @property
     def _request_headers(self) -> dict[str, str]:
@@ -62,7 +67,11 @@ class HTTP(RerankFunc):
         self, query: str, documents: Sequence[str], /, limit: int | None = None
     ) -> Mapping[int, float]:
         body = _RerankRequest(
-            model=self.model, query=query, documents=list(documents), top_n=limit
+            model=self.model,
+            query=query,
+            documents=list(documents),
+            top_n=limit,
+            instruction=self.instruction,
         )
         response = await self.client.post(
             self.url,
