@@ -7,21 +7,22 @@ from itertools import batched, chain
 from typing import override
 
 import numpy as np
-from pydantic_ai.embeddings import Embedder, EmbeddingSettings, EmbedInputType
+from pydantic_ai.embeddings import Embedder, EmbeddingSettings
 
 from ....helpers import bounded_gather
 from ....typing import EmbeddingFunc, NumpyArray
+from ..core import Asymmetric
 
 
 @dataclass(slots=True, frozen=True)
-class PydanticAI(EmbeddingFunc[str, NumpyArray]):
+class PydanticAI(Asymmetric, EmbeddingFunc[str, NumpyArray]):
     """Embeddings using pydantic-ai's Embedder interface.
 
-    The texts are sent in requests of at most `batch_size` texts, `concurrency` of them at a time.
+    The texts are sent in requests of at most `batch_size` texts, `concurrency` of them at a time,
+    behind the prefixes of `Asymmetric`, with the input type for the providers that embed queries otherwise.
 
     Args:
         embedder: The pydantic-ai embedder.
-        input_type: Whether the texts are queries or documents, which some models embed differently.
         batch_size: Most texts of one request, OpenAI accepts 2048.
         concurrency: Most requests at a time.
         settings: Passed to every request, such as `truncate`, `dimensions` or `extra_body`.
@@ -31,7 +32,6 @@ class PydanticAI(EmbeddingFunc[str, NumpyArray]):
     """
 
     embedder: Embedder = field(repr=False)
-    input_type: EmbedInputType
     batch_size: int = 2048
     concurrency: int = 4
     settings: EmbeddingSettings | None = None
@@ -41,6 +41,9 @@ class PydanticAI(EmbeddingFunc[str, NumpyArray]):
     async def __call__(self, values: Sequence[str], /) -> Sequence[NumpyArray]:
         if not values:
             return []
+
+        if self.prefix:
+            values = [self.prefix + text for text in values]
 
         limit = self.max_input_tokens or await self.embedder.max_input_tokens()
 

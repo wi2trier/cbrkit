@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import operator
 import sqlite3
 from collections.abc import (
     Generator,
@@ -12,13 +13,14 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
     Annotated,
     Any,
     Literal,
     Protocol,
+    Self,
     override,
     runtime_checkable,
 )
@@ -35,6 +37,36 @@ from ...typing import (
     SimSeq,
 )
 from .metrics import VECTOR_METRICS
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Asymmetric:
+    """The input type and prefixes every embedder of queries and documents shares, so local and remote ones are exchangeable.
+
+    An embedder embeds documents, and its `queries`, which `for_queries` returns, embed queries.
+    A local model applies its own prompts where a prefix is empty,
+    while a remote one sends the texts as they are, since OpenAI-compatible servers apply none.
+
+    Args:
+        input_type: Whether the texts are queries or documents.
+        query_prefix: Prepended to every query, such as `"query: "` for e5 models
+            or `"Instruct: <task>\\nQuery:"` for Qwen3-Embedding models.
+        document_prefix: Prepended to every document, such as `"passage: "` for e5 models.
+    """
+
+    input_type: Literal["query", "document"] = "document"
+    query_prefix: str = ""
+    document_prefix: str = ""
+
+    @property
+    def prefix(self) -> str:
+        """The prefix of the input type."""
+        return self.query_prefix if self.input_type == "query" else self.document_prefix
+
+    @property
+    def queries(self) -> Self:
+        """The embedder of queries, sharing the model of this one."""
+        return self if self.input_type == "query" else replace(self, input_type="query")
 
 
 @runtime_checkable
@@ -305,49 +337,48 @@ class Scratch[E](MutableMapping[str, E]):
     Args:
         base: Embeddings by text that are only read, such as a `SQLiteStore`.
         max_size: Most embeddings kept in memory.
+        memory: The embeddings written, which instances may share.
     """
 
     base: Mapping[str, E] = field(repr=False)
     max_size: int = 1024
-    _memory: dict[str, E] = field(
-        default_factory=dict, init=False, repr=False, compare=False
-    )
+    memory: dict[str, E] = field(default_factory=dict, repr=False, compare=False)
 
     @override
     def __getitem__(self, text: str, /) -> E:
-        if text in self._memory:
-            self._memory[text] = self._memory.pop(text)
+        if text in self.memory:
+            self.memory[text] = self.memory.pop(text)
 
-            return self._memory[text]
+            return self.memory[text]
 
         return self.base[text]
 
     def get_many(self, texts: Sequence[str], /) -> dict[str, E]:
         """Reads the known embeddings of the given texts, the missing ones from the base in one go."""
-        known = {text: self[text] for text in texts if text in self._memory}
+        known = {text: self[text] for text in texts if text in self.memory}
         known |= _get_many(self.base, [text for text in texts if text not in known])
 
         return known
 
     @override
     def __setitem__(self, text: str, vector: E, /) -> None:
-        self._memory.pop(text, None)
-        self._memory[text] = vector
+        self.memory.pop(text, None)
+        self.memory[text] = vector
 
-        if len(self._memory) > self.max_size:
-            del self._memory[next(iter(self._memory))]
+        if len(self.memory) > self.max_size:
+            del self.memory[next(iter(self.memory))]
 
     @override
     def __delitem__(self, text: str, /) -> None:
-        del self._memory[text]
+        del self.memory[text]
 
     @override
     def __iter__(self) -> Iterator[str]:
-        return iter(self._memory)
+        return iter(self.memory)
 
     @override
     def __len__(self) -> int:
-        return len(self._memory)
+        return len(self.memory)
 
 
 @runtime_checkable
@@ -398,15 +429,22 @@ class EmbeddingCache[E](EmbeddingFunc[str, E]):
 
     embedder: EmbeddingFunc[str, E]
     store: MutableMapping[str, E] = field(repr=False)
-    queries: EmbeddingFunc[str, E] = field(init=False, repr=False, compare=False)
+    _queries: dict[str, E] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "queries",
-            self
-            if isinstance(self.store, Scratch)
-            else EmbeddingCache(embedder=self.embedder, store=Scratch(self.store)),
+    @property
+    def queries(self) -> EmbeddingFunc[str, E]:
+        """The cache of the queries, which keeps them in memory beside the store."""
+        if isinstance(self.store, Scratch):
+            return self
+
+        queries = for_queries(self.embedder)
+        # Queries embedded otherwise than documents never read their vectors.
+        base = self.store if queries is self.embedder else {}
+
+        return EmbeddingCache(
+            embedder=queries, store=Scratch(base, memory=self._queries)
         )
 
     @override
@@ -439,6 +477,16 @@ class Concat[V](EmbeddingFunc[V, NumpyArray]):
 
     embedders: Sequence[EmbeddingFunc[V, NumpyArray]]
 
+    @property
+    def queries(self) -> Concat[V]:
+        """The concatenation of the `for_queries` of every embedder, itself if none embeds queries otherwise."""
+        embedders = [for_queries(embedder) for embedder in self.embedders]
+
+        if all(map(operator.is_, embedders, self.embedders)):
+            return self
+
+        return Concat(embedders=embedders)
+
     @override
     async def __call__(self, values: Sequence[V], /) -> Sequence[NumpyArray]:
         nested_vecs = await asyncio.gather(*(func(values) for func in self.embedders))
@@ -447,6 +495,7 @@ class Concat[V](EmbeddingFunc[V, NumpyArray]):
 
 
 __all__ = [
+    "Asymmetric",
     "Concat",
     "Embedder",
     "Embedding",

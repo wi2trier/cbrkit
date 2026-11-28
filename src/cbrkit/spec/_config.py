@@ -340,7 +340,7 @@ def providers(
         from ..sim.embed import PydanticAI as PydanticAIEmbedder
 
         func: EmbeddingFunc[str, NumpyArray] = PydanticAIEmbedder(
-            embeddings.Embedder(model), input_type="document"
+            embeddings.Embedder(model)
         )
 
         if config.providers.cache and casebase is not None:

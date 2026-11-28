@@ -6,6 +6,8 @@ and `EmbeddingCache` keeps the vectors of an embedding function in a store the c
 a dict in memory or a `SQLiteStore` on disk.
 Local embedding functions are `SentenceTransformers`, `SparseEncoder` and `BM25Encoder`,
 and `PydanticAI` reaches every remote provider that Pydantic AI supports, with the `pydantic-ai` extra.
+The embedders of queries and documents share the fields of `Asymmetric`, so a local and a remote one are exchangeable,
+and `for_queries` returns the embedder of queries of any of them.
 A specification names its embedders, which `cbrkit.spec.bind` binds, so it holds no provider settings.
 Embedding functions are asynchronous (`cbrkit.typing.EmbeddingFunc`), local models load their weights on the first call,
 and the synchronous `Embedding` measure waits for them with `cbrkit.helpers.wait`.
@@ -24,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..._lazy import lazy_exports
 from .core import (
+    Asymmetric,
     Concat,
     Embedder,
     Embedding,
@@ -51,6 +54,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Angular",
+    "Asymmetric",
     "BM25Encoder",
     "Concat",
     "Cosine",

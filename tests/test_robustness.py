@@ -238,7 +238,6 @@ def test_pydantic_ai_embeddings_batch_and_fit_the_model():
 
     embed = cbrkit.sim.embed.PydanticAI(
         embeddings.Embedder(Model()),
-        input_type="document",
         batch_size=2,
         settings={"extra_body": {"truncate_prompt_tokens": -1}},
         max_input_tokens=1024,
@@ -269,12 +268,34 @@ def test_pydantic_ai_embeddings_fit_the_limit_the_model_reports():
 
             return await super().embed(inputs, input_type=input_type, settings=settings)
 
-    embed = cbrkit.sim.embed.PydanticAI(
-        embeddings.Embedder(Model()), input_type="document"
-    )
+    embed = cbrkit.sim.embed.PydanticAI(embeddings.Embedder(Model()))
     asyncio.run(embed(["word " * 3000]))
 
     assert len(sent[0].split()) <= 1024
+
+
+def test_queries_embed_by_input_type_and_prefix_beside_the_document_store():
+    embeddings = pytest.importorskip("pydantic_ai.embeddings")
+    from pydantic_ai.embeddings.test import TestEmbeddingModel
+
+    sent: list[tuple[str, str]] = []
+
+    class Model(TestEmbeddingModel):
+        async def embed(self, inputs, *, input_type, settings=None):
+            sent.extend((input_type, text) for text in inputs)
+
+            return await super().embed(inputs, input_type=input_type, settings=settings)
+
+    embed = cbrkit.sim.embed.PydanticAI(
+        embeddings.Embedder(Model()), query_prefix="Query: "
+    )
+    store: dict[str, np.ndarray] = {}
+    cache = cbrkit.sim.embed.EmbeddingCache(embedder=embed, store=store)
+    asyncio.run(cache(["a"]))
+    asyncio.run(cbrkit.sim.embed.for_queries(cache)(["a"]))
+
+    assert sent == [("document", "a"), ("query", "Query: a")]
+    assert list(store) == ["a"]
 
 
 def test_csv_rewrite_keeps_old_rows_beside_new_ones(tmp_path):

@@ -1,29 +1,25 @@
 """sentence-transformers dense embedding provider."""
 
 import asyncio
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from functools import partial
-from typing import Any, Literal, cast, override
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal, cast, override
 
 from sentence_transformers import SentenceTransformer
 
-from ....helpers import lazy
+from ...._util import encode
 from ....typing import EmbeddingFunc, NumpyArray
-
-
-def _load(model: str | SentenceTransformer, device: str | None) -> Callable[..., Any]:
-    return (
-        SentenceTransformer(model, device=device) if isinstance(model, str) else model
-    ).encode
+from ..core import Asymmetric
 
 
 @dataclass(slots=True, frozen=True)
-class SentenceTransformers(EmbeddingFunc[str, NumpyArray]):
+class SentenceTransformers(Asymmetric, EmbeddingFunc[str, NumpyArray]):
     """Semantic similarity using [sentence-transformers](https://www.sbert.net/)
 
     The weights of a model given by name are loaded on the first call,
+    once per process for every instance on the same device, so its `queries` share them,
     and the texts are encoded in a worker thread.
+    Queries and documents are encoded with the prompts of the model, or with the prefixes of `Asymmetric` if set.
 
     Args:
         model: Either the name of a [pretrained model](https://www.sbert.net/docs/pretrained_models.html)
@@ -43,12 +39,6 @@ class SentenceTransformers(EmbeddingFunc[str, NumpyArray]):
     truncate_dim: int | None = None
     normalize_embeddings: bool = False
     device: str | None = None
-    _encode: Callable[..., Any] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "_encode", lazy(partial(_load, self.model, self.device))
-        )
 
     @override
     async def __call__(self, values: Sequence[str], /) -> Sequence[NumpyArray]:
@@ -56,8 +46,13 @@ class SentenceTransformers(EmbeddingFunc[str, NumpyArray]):
             return []
 
         vecs = await asyncio.to_thread(
-            self._encode,
+            encode,
+            SentenceTransformer,
+            self.model,
+            self.device,
+            self.input_type,
             cast(list[str], values),
+            prompt=self.prefix or None,
             convert_to_numpy=True,
             batch_size=self.batch_size,
             show_progress_bar=self.show_progress_bar,

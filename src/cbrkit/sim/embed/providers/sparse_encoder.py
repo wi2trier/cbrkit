@@ -1,25 +1,19 @@
 """sentence-transformers sparse embedding provider."""
 
 import asyncio
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from functools import partial
-from typing import Any, cast, override
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import cast, override
 
 import sentence_transformers
 
-from ....helpers import lazy
+from ...._util import encode
 from ....typing import EmbeddingFunc, SparseVector
-
-
-def _load(model: str | sentence_transformers.SparseEncoder) -> Callable[..., Any]:
-    return (
-        sentence_transformers.SparseEncoder(model) if isinstance(model, str) else model
-    ).encode
+from ..core import Asymmetric
 
 
 @dataclass(slots=True, frozen=True)
-class SparseEncoder(EmbeddingFunc[str, SparseVector]):
+class SparseEncoder(Asymmetric, EmbeddingFunc[str, SparseVector]):
     """Sparse embeddings using `sentence-transformers <https://www.sbert.net/>`_ SparseEncoder.
 
     Wraps any `SparseEncoder` model, including SPLADE variants and other
@@ -27,7 +21,10 @@ class SparseEncoder(EmbeddingFunc[str, SparseVector]):
     corresponds to a vocabulary token and the value represents the token's
     importance.
     The weights of a model given by name are loaded on the first call,
+    once per process for every instance on the same device, so its `queries` share them,
     and the texts are encoded in a worker thread.
+    Queries and documents are encoded with the encoders and prompts of the model,
+    such as the lighter query encoder of an inference-free model, or with the prefixes of `Asymmetric` if set.
 
     Args:
         model: Either the name of a sparse model (e.g.,
@@ -35,15 +32,13 @@ class SparseEncoder(EmbeddingFunc[str, SparseVector]):
             `SparseEncoder` instance.
         batch_size: Batch size for encoding.
         show_progress_bar: Whether to show a progress bar.
+        device: Device of a model given by name, such as `"cpu"`, detected if None.
     """
 
     model: str | sentence_transformers.SparseEncoder
     batch_size: int = 32
     show_progress_bar: bool | None = None
-    _encode: Callable[..., Any] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_encode", lazy(partial(_load, self.model)))
+    device: str | None = None
 
     @override
     async def __call__(self, values: Sequence[str], /) -> Sequence[SparseVector]:
@@ -51,8 +46,13 @@ class SparseEncoder(EmbeddingFunc[str, SparseVector]):
             return []
 
         embeddings = await asyncio.to_thread(
-            self._encode,
+            encode,
+            sentence_transformers.SparseEncoder,
+            self.model,
+            self.device,
+            self.input_type,
             cast(list[str], values),
+            prompt=self.prefix or None,
             batch_size=self.batch_size,
             show_progress_bar=self.show_progress_bar,
             convert_to_sparse_tensor=True,

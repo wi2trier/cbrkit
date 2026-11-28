@@ -3,7 +3,8 @@
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from heapq import nlargest
 from operator import itemgetter
-from typing import Any, cast
+from threading import Lock
+from typing import Any, Literal, cast
 from uuid import uuid7
 
 from .errors import Conflict, Refused
@@ -14,6 +15,43 @@ RRF_K = 60
 
 RETRIES = 2
 """How often a run is planned again when the storage changed before its changes were applied."""
+
+
+_models: dict[tuple[Callable[..., Any], str, str | None], Any] = {}
+_loading = Lock()
+
+
+def load_model[M](factory: Callable[..., M], model: M | str, device: str | None) -> M:
+    """The model `factory` loads by its name on `device`, once per process for every caller, or `model` if it is loaded.
+
+    Loads hold a lock, so concurrent callers never load the same weights twice.
+    """
+    if not isinstance(model, str):
+        return model
+
+    with _loading:
+        key = (factory, model, device)
+
+        if key not in _models:
+            _models[key] = factory(model, device=device)
+
+        return _models[key]
+
+
+def encode[M](
+    factory: Callable[..., M],
+    model: M | str,
+    device: str | None,
+    input_type: Literal["query", "document"],
+    texts: list[str],
+    /,
+    **kwargs: Any,
+) -> Any:
+    """The `texts` encoded by `encode_query` or `encode_document` of the sentence-transformers model of `load_model`."""
+    loaded: Any = load_model(factory, model, device)
+    encoder = loaded.encode_query if input_type == "query" else loaded.encode_document
+
+    return encoder(texts, **kwargs)
 
 
 def get_name(obj: object) -> str:
