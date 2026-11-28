@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx2
 from pydantic import BaseModel
@@ -47,6 +48,8 @@ class HTTP(RerankFunc):
             `api_key` takes precedence over an `Authorization` entry here.
         instruction: Task instruction of an instruction-aware model, such as Qwen3-Reranker,
             its own if None, as `CrossEncoder` applies it.
+        extra_body: Merged into the JSON body of every request, which it may override,
+            such as `{"truncate_prompt_tokens": -1}` for vLLM to truncate documents over the length of the model.
     """
 
     model: str
@@ -55,6 +58,7 @@ class HTTP(RerankFunc):
     api_key: str | None = field(default=None, repr=False)
     extra_headers: Mapping[str, str] | None = None
     instruction: str | None = None
+    extra_body: Mapping[str, Any] | None = None
 
     @property
     def _request_headers(self) -> dict[str, str]:
@@ -75,7 +79,7 @@ class HTTP(RerankFunc):
         )
         response = await self.client.post(
             self.url,
-            json=body.model_dump(exclude_none=True),
+            json=body.model_dump(exclude_none=True) | dict(self.extra_body or {}),
             headers=self._request_headers,
         )
         response.raise_for_status()
