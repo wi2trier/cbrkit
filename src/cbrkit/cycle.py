@@ -51,7 +51,8 @@ from ._phase import call
 from ._util import get_name
 from .adapt import ADAPTATIONS
 from .model import QueryResult, Result, Step
-from .schema import using
+from .schema import Family, using
+from .schema._family import scope
 from .sim import MEASURES
 from .typing import AnyCbrFunc, Casebase, Float, Index, JsonEntry
 
@@ -72,9 +73,10 @@ or None if the first function searches its own storage."""
 
 
 @cache
-def _adapter(cls: type) -> TypeAdapter[Any]:
-    # the built-in measures and adaptations that the nested fields of the phases are declared by name for
-    with using(MEASURES, ADAPTATIONS):
+def _adapter(cls: type, families: frozenset[Family]) -> TypeAdapter[Any]:
+    # the families of the scope of the caller, besides the built-in measures and adaptations
+    # that the nested fields of the phases are declared by name for
+    with using(*families, MEASURES, ADAPTATIONS):
         return TypeAdapter(cls)
 
 
@@ -99,7 +101,9 @@ def get_metadata(obj: object) -> JsonEntry:
     if is_dataclass(obj) and "__pydantic_config__" in vars(type(obj)):
         # values that do not serialize by the type of the class, such as custom functions, fall back to the fields
         with suppress(PydanticSerializationError, ValueError):
-            return _adapter(type(obj)).dump_python(obj, mode="json", warnings="error")
+            return _adapter(type(obj), scope()).dump_python(
+                obj, mode="json", warnings="error"
+            )
 
     if is_dataclass(obj) and not isinstance(obj, type):
         return {

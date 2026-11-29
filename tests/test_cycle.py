@@ -1,6 +1,8 @@
 """Integration tests for cbrkit pipelines and CBR cycles."""
 
 import asyncio
+from dataclasses import dataclass, field
+from typing import Literal
 
 import cbrkit
 
@@ -287,3 +289,28 @@ def test_retrieve_combine_weighted(cars_csv_casebase, car_query):
     # All combined scores should be valid floats
     for score in result.similarities.values():
         assert 0.0 <= float(score) <= 1.0
+
+
+def test_metadata_follows_the_families_in_scope() -> None:
+    @cbrkit.schema.serializable
+    @dataclass(slots=True, frozen=True, kw_only=True)
+    class Prefix:
+        """Whether the case starts with the query."""
+
+        kind: Literal["prefix"] = field(default="prefix", repr=False)
+
+        def __call__(self, x: str, y: str) -> float:
+            return float(x.startswith(y))
+
+    retriever = cbrkit.retrieve.Retriever(measure=Prefix())
+    serialized = {
+        "limit": None,
+        "min_similarity": None,
+        "normalize_scores": False,
+        "measure": {"kind": "prefix"},
+    }
+
+    assert cbrkit.cycle.get_metadata(retriever) != serialized
+
+    with cbrkit.schema.using(cbrkit.schema.Family("measure", (Prefix,))):
+        assert cbrkit.cycle.get_metadata(retriever) == serialized

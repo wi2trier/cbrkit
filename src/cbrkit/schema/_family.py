@@ -228,6 +228,11 @@ def resolve(family: Family) -> Family:
     return family
 
 
+def scope() -> frozenset[Family]:
+    """The families that `using` adds in the current context, a key for the schemas built in it."""
+    return frozenset(_SCOPE.get().values())
+
+
 @contextmanager
 def using(*families: Family) -> Generator[None]:
     """Adds the members of families to the fields annotated with families of the same names.
