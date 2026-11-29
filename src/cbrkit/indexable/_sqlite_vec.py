@@ -326,8 +326,29 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
 
         return shadows
 
-    def _create_shadows(self, sync_conn: sa.Connection) -> None:
-        for kind, name, definition in self._shadows():
+    def _create_shadows(self, sync_conn: sa.Connection, *, fit: bool = False) -> None:
+        stored = {
+            name: (kind, sql)
+            for kind, name, sql in sync_conn.execute(
+                sa.text("SELECT type, name, sql FROM sqlite_schema")
+            )
+        }
+        pending = [
+            (kind, name, definition)
+            for kind, name, definition in self._shadows()
+            if name not in stored
+            or (fit and stored[name][1] != f'CREATE {kind} "{name}" {definition}')
+        ]
+        fingerprint = self.fingerprint_table_name
+
+        if pending and fingerprint in stored:
+            sync_conn.execute(sa.text(f'DELETE FROM "{fingerprint}"'))
+
+        for kind, name, definition in pending:
+            if name in stored:
+                live_kind, _ = stored[name]
+                sync_conn.execute(sa.text(f'DROP {live_kind.upper()} "{name}"'))
+
             sync_conn.execute(
                 sa.text(f'CREATE {kind} IF NOT EXISTS "{name}" {definition}')
             )
@@ -397,8 +418,8 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
     async def reconcile(self, fingerprint: str, /) -> bool:
         """Fit the shadows to their declaration and rebuild them if they or what made the vectors changed.
 
-        A shadow of another definition, such as of another dimension, metric, tokenizer, or column,
-        is dropped with its recorded fingerprint and created again empty,
+        A missing shadow or one with a different definition is created empty,
+        invalidating the recorded fingerprint,
         and the fingerprint is recorded only after the rebuild, so a crash at any point makes the next call rebuild again.
         The rebuild runs in one transaction, see `reindex`.
 
@@ -413,13 +434,16 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             Refused: When the storage is scoped, since a rebuild writes every row.
         """
         self._require_unscoped()
+        table = self.fingerprint_table_name
 
         async with self.engine.begin() as conn:
-            if await conn.run_sync(self._fit_shadows) == fingerprint:
+            await conn.run_sync(self._create_shadows, fit=True)
+            recorded = await conn.scalar(sa.text(f'SELECT fingerprint FROM "{table}"'))
+
+            if recorded == fingerprint:
                 return False
 
         _ = await self.reindex()
-        table = self.fingerprint_table_name
 
         async with self.engine.begin() as conn:
             await conn.execute(sa.text(f'DELETE FROM "{table}"'))
@@ -429,33 +453,6 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             )
 
         return True
-
-    def _fit_shadows(self, conn: sa.Connection) -> str | None:
-        """Drop the shadows whose stored definition differs from the declared one, create the missing ones, and return the recorded fingerprint."""
-        stored = {
-            name: (kind, sql)
-            for kind, name, sql in conn.execute(
-                sa.text("SELECT type, name, sql FROM sqlite_schema")
-            )
-        }
-        changed = False
-
-        for kind, name, definition in self._shadows():
-            if (live := stored.get(name)) is not None and live[1] != (
-                f'CREATE {kind} "{name}" {definition}'
-            ):
-                conn.execute(sa.text(f'DROP {live[0].upper()} "{name}"'))
-                changed = True
-
-        self._create_shadows(conn)
-        table = self.fingerprint_table_name
-
-        if changed:
-            conn.execute(sa.text(f'DELETE FROM "{table}"'))
-
-            return None
-
-        return conn.execute(sa.text(f'SELECT fingerprint FROM "{table}"')).scalar()
 
     async def _clear_index(self, conn: AsyncConnection) -> None:
         """Empty the `vec0` / FTS5 shadows before `reindex` fills them again."""

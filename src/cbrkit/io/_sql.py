@@ -21,6 +21,7 @@ class SQLQuery(Mapping[Any, dict[str, Any]]):
     The host creates and disposes the engine, and a connection of the host runs the query in its current transaction.
     The query may join tables, read views, aggregate, or compute columns,
     and needs no primary key or declared schema.
+    Result column names must be unique. Use aliases where names would collide.
     `cbrkit.indexable.SQLAlchemy` is the writable storage of a single managed table instead.
 
     Args:
@@ -54,7 +55,7 @@ class SQLQuery(Mapping[Any, dict[str, Any]]):
     query: str | sa.Executable
     params: Mapping[str, Any] = field(default_factory=dict)
     key_column: str | None = None
-    _data: Mapping[Any, dict[str, Any]] = field(init=False, repr=False)
+    _data: dict[Any, dict[str, Any]] = field(init=False, repr=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         stmt: sa.Executable = (
@@ -66,12 +67,17 @@ class SQLQuery(Mapping[Any, dict[str, Any]]):
             else self.engine.connect()
         )
 
-        with connection as conn:
-            rows = conn.execute(stmt, self.params or None).mappings().all()
+        with connection as conn, conn.execute(stmt, self.params or None) as result:
+            columns = tuple(result.keys())
 
-        object.__setattr__(
-            self, "_data", keyed((dict(row) for row in rows), self.key_column)
-        )
+            # A mapping would keep only the last of the columns sharing a name.
+            if len(set(columns)) != len(columns):
+                raise ValueError(
+                    "SQLQuery requires unique result column names. Use aliases for duplicate columns."
+                )
+
+            rows = (dict(zip(columns, row, strict=True)) for row in result)
+            self._data.update(keyed(rows, self.key_column))
 
     def __getitem__(self, key: Any) -> dict[str, Any]:
         return self._data[key]

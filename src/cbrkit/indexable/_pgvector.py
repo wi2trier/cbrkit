@@ -349,7 +349,7 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         )
 
         async with self.engine.connect() as conn:
-            held = dict((await conn.execute(stmt)).tuples())
+            held = {value: embedding for value, embedding in await conn.execute(stmt)}
 
         pending: list[dict[str, Any]] = []
 

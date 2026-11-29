@@ -105,6 +105,28 @@ def test_yaml_keeps_entries_across_documents(tmp_path):
         cbrkit.io.load(path)
 
 
+def test_sql_query_rejects_duplicate_column_labels() -> None:
+    """Reject duplicate labels before converting the result rows to dictionaries."""
+    pytest.importorskip("sqlalchemy")
+
+    import sqlalchemy as sa
+
+    engine = sa.create_engine("sqlite://")
+
+    try:
+        with engine.connect() as conn:
+            queries = (
+                "SELECT 1 AS id, 2 AS id",
+                sa.select(sa.literal(1).label("id"), sa.literal(2).label("id")),
+            )
+
+            for query in queries:
+                with pytest.raises(ValueError, match="unique result column names"):
+                    cbrkit.io.SQLQuery(engine=conn, query=query)
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("format", ["csv", "json", "jsonl", "parquet", "yaml"])
 def test_formats_round_trip_by_key(tmp_path, format):
     cases = {"x": {"name": "a", "price": 1}, "y": {"name": "b", "price": 2}}

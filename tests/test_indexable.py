@@ -5,6 +5,7 @@ import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -123,6 +124,7 @@ def test_sqlite_vec_reconcile(tmp_path: Path) -> None:
     pytest.importorskip("sqlite_vec")
     pytest.importorskip("aiosqlite")
 
+    import sqlalchemy as sa
     from sqlalchemy.ext.asyncio import create_async_engine
 
     async def main() -> None:
@@ -147,6 +149,13 @@ def test_sqlite_vec_reconcile(tmp_path: Path) -> None:
         assert await old.reconcile("b")
 
         new = storage("vector")
+        assert await new.reconcile("b")
+        assert not await new.reconcile("b")
+
+        async with engine.begin() as conn:
+            await conn.execute(sa.text(f'DROP TABLE "{new.vec_table_name}"'))
+
+        await new.create()
         assert await new.reconcile("b")
         assert not await new.reconcile("b")
 
@@ -397,6 +406,45 @@ def test_pgvector_reindex_pages_outside_transactions(tmp_path: Path) -> None:
         assert atomic_commits == 1
         assert paged_commits > atomic_commits
         await engine.dispose()
+
+    asyncio.run(main())
+
+
+def test_pgvector_prepare_reuses_embeddings() -> None:
+    """Reuse a stored embedding and embed only the new text."""
+    pytest.importorskip("aiosqlite")
+    pytest.importorskip("pgvector")
+
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+
+    from cbrkit.indexable import Pgvector
+
+    async def main() -> None:
+        engine = create_async_engine("sqlite+aiosqlite://")
+        storage = Pgvector[str, str](
+            engine,
+            value_column="text",
+            vector_dim=6,
+            embedder=_toy_embed,
+            scope=Unscoped.TABLE,
+        )
+
+        try:
+            async with engine.connect() as conn:
+                result = await conn.execute(
+                    sa.select(sa.literal("red"), sa.literal([2.0] * 6, type_=sa.JSON()))
+                )
+
+            with patch.object(AsyncConnection, "execute", return_value=result):
+                prepared = await storage.prepare(
+                    {"a": "red", "b": "blue"}, reuse=sa.true()
+                )
+        finally:
+            await engine.dispose()
+
+        assert prepared.rows[0][storage.vector_column] == [2.0] * 6
+        assert prepared.rows[1][storage.vector_column].tolist() == [0, 1, 0, 0, 0, 0]
 
     asyncio.run(main())
 
@@ -782,6 +830,85 @@ def test_sqlalchemy_rejects_an_onupdate_reading_the_context() -> None:
             value_column="text",
             scope=Unscoped.TABLE,
         )
+
+
+def test_sqlalchemy_upserts_rows_with_different_columns() -> None:
+    """Apply only the columns each row supplies."""
+    pytest.importorskip("aiosqlite")
+
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from cbrkit.indexable import SQLAlchemy
+
+    table = sa.Table(
+        "cases",
+        sa.MetaData(),
+        sa.Column("id", sa.Text, primary_key=True),
+        sa.Column("text", sa.Text),
+        sa.Column("note", sa.Text),
+    )
+
+    async def main() -> None:
+        engine = create_async_engine("sqlite+aiosqlite://")
+        storage = SQLAlchemy[str, dict[str, str | None]](
+            engine, table=table, scope=Unscoped.TABLE
+        )
+
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(table.create)
+
+            await storage.patch_index(upsert={"a": {"text": "old", "note": "keep"}})
+            await storage.patch_index(
+                upsert={"a": {"text": "alpha"}, "b": {"text": "beta", "note": "new"}}
+            )
+            await storage.patch_index(upsert={"a": {}, "c": {}})
+
+            assert await storage.get_index() == {
+                "a": {"text": "alpha", "note": "keep"},
+                "b": {"text": "beta", "note": "new"},
+                "c": {"text": None, "note": None},
+            }
+        finally:
+            await engine.dispose()
+
+    asyncio.run(main())
+
+
+def test_sqlalchemy_round_trips_declarative_models() -> None:
+    """Resolve SQL column names to the attributes of a plain declarative model."""
+    pytest.importorskip("aiosqlite")
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+    from cbrkit.indexable import SQLAlchemy
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Doc(Base):
+        __tablename__ = "docs"
+        key: Mapped[str] = mapped_column("id", primary_key=True)
+        body: Mapped[str] = mapped_column("text")
+
+    async def main() -> None:
+        engine = create_async_engine("sqlite+aiosqlite://")
+
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+
+            storage = SQLAlchemy[str, Doc](engine, model=Doc, scope=Unscoped.TABLE)
+            await storage.patch_index(upsert={"a": Doc(body="alpha")})
+            doc = (await storage.get_index())["a"]
+
+            assert (doc.key, doc.body) == ("a", "alpha")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(main())
 
 
 def test_sqlalchemy_reads_a_reflected_table() -> None:

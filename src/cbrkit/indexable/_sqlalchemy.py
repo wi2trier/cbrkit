@@ -14,13 +14,14 @@ from contextlib import asynccontextmanager
 from dataclasses import KW_ONLY, dataclass, field, replace
 from enum import Enum
 from inspect import signature, unwrap
-from itertools import batched
+from itertools import batched, groupby
 from typing import Any, ClassVar, Self, cast
 from uuid import UUID, uuid7
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.orm import Mapper
 
 from .._util import (
     check_expected,
@@ -316,10 +317,22 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
                 columns=(self.value_column,), value_column=self.value_column
             )
 
+        attributes = {}
+        mapper = sa.inspect(self.model, raiseerr=False)
+
+        if isinstance(mapper, Mapper):
+            attributes = {
+                column.name: attribute.key
+                for attribute in mapper.column_attrs
+                for column in attribute.columns
+                if isinstance(column, sa.Column) and column.table is self._table
+            }
+
         return RowCodec(
             model=self.model,
             columns=tuple(self._payload_column_names()),
             key_column=self.key,
+            attributes=attributes,
         )
 
     # -- subclass hooks ------------------------------------------------------
@@ -367,44 +380,44 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         """Rows per statement that stay under the dialect's bind-parameter cap."""
         return max(1, self._PARAM_LIMIT // per_row)
 
-    def _table_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _table_rows(self, rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Narrow `rows` to keys that are actually columns of the table.
 
         `_populate_system_columns` may attach a value belonging to a
         backend's side structure rather than to the table (sqlite_vec's `vec0`
         shadow), so the statements below narrow rather than trusting the dicts.
         """
-        if not rows or not (extras := rows[0].keys() - self._table.c.keys()):
-            return rows
+        columns = set(self._table.c.keys())
 
-        return [{k: v for k, v in row.items() if k not in extras} for row in rows]
+        for row in rows:
+            if row.keys() <= columns:
+                yield row
+            else:
+                yield {k: v for k, v in row.items() if k in columns}
 
     async def _do_upsert(
         self, conn: AsyncConnection, rows: list[dict[str, Any]]
     ) -> None:
-        """Upsert `rows` in parameter-cap-sized batches.
+        """Upsert `rows` in parameter-cap-sized batches with matching columns.
 
         PostgreSQL and SQLite use `INSERT ... ON CONFLICT DO UPDATE`, MySQL and MariaDB
         `INSERT ... ON DUPLICATE KEY UPDATE`, and other dialects delete and insert the rows again.
         A native upsert updates the written columns and applies the `onupdate` of the others,
         which SQLAlchemy leaves out of such statements, evaluating a callable once per statement.
         """
-        rows = self._table_rows(rows)
-        if not rows:
-            return
-
         kc = self._table.c[self.key]
 
-        for chunk in batched(rows, self._param_batch(len(rows[0]))):
-            stmt = self._upsert(conn.dialect.name, chunk)
+        for columns, group in groupby(self._table_rows(rows), key=dict.keys):
+            for chunk in batched(group, self._param_batch(len(columns))):
+                stmt = self._upsert(conn.dialect.name, chunk)
 
-            if stmt is None:
-                await conn.execute(
-                    sa.delete(self._table).where(kc.in_([r[self.key] for r in chunk]))
-                )
-                stmt = sa.insert(self._table).values(chunk)
+                if stmt is None:
+                    await conn.execute(
+                        sa.delete(self._table).where(kc.in_([r[self.key] for r in chunk]))
+                    )
+                    stmt = sa.insert(self._table).values(chunk)
 
-            await conn.execute(stmt)
+                await conn.execute(stmt)
 
     def _upsert(
         self, dialect: str, rows: Sequence[Mapping[str, Any]]
@@ -422,16 +435,18 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
             case "postgresql" | "sqlite":
                 insert = postgresql.insert if dialect == "postgresql" else sqlite.insert
                 stmt = insert(self._table).values(rows)
-                new = stmt.excluded
-                return stmt.on_conflict_do_update(
-                    index_elements=[self._table.c[self.key]],
-                    set_={c: new[c] for c in columns if c != self.key} | updates,
-                )
+                values = {c: stmt.excluded[c] for c in columns if c != self.key} | updates
+                target = [self._table.c[self.key]]
+
+                if not values:
+                    return stmt.on_conflict_do_nothing(index_elements=target)
+
+                return stmt.on_conflict_do_update(index_elements=target, set_=values)
             case "mysql" | "mariadb":
                 stmt = mysql.insert(self._table).values(rows)
-                new = stmt.inserted
+                values = {c: stmt.inserted[c] for c in columns if c != self.key} | updates
                 return stmt.on_duplicate_key_update(
-                    {c: new[c] for c in columns if c != self.key} | updates
+                    values or {self.key: self._table.c[self.key]}
                 )
             case _:
                 return None

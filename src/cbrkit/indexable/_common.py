@@ -61,7 +61,7 @@ def make_codec[V](
     )
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True)
 class RowCodec[V]:
     """Convert a casebase value `V` to/from a column-payload mapping.
 
@@ -92,6 +92,7 @@ class RowCodec[V]:
         value_column: Column of plain text values, mappings if None and there is no model.
         key_column: Column of the key, which `decode` restores into the field of that name if the model has one,
             so a field that the model would otherwise fill itself, such as a generated id, matches the key.
+        attributes: Model attribute names for columns mapped under a different name.
 
     Examples:
         >>> import dataclasses
@@ -112,23 +113,32 @@ class RowCodec[V]:
     columns: tuple[str, ...] = ()
     value_column: str | None = None
     key_column: str | None = None
+    attributes: Mapping[str, str] = field(default_factory=dict)
+    names: dict[str, str] = field(init=False, default_factory=dict)
+    """The model attribute of each column."""
     key_field: str | None = field(init=False, default=None)
     init_fields: frozenset[str] | None = field(init=False, default=None)
     """The fields the constructor of a dataclass model takes, None for other models."""
 
     def __post_init__(self) -> None:
-        if self.model is None:
+        if (model := self.model) is None:
             return
 
-        model = cast(_DataclassOrModel, self.model)
+        self.names = {c: self.attributes.get(c, c) for c in self.columns}
 
-        if self.key_column in model_columns(model):
-            object.__setattr__(self, "key_field", self.key_column)
+        if self.key_column is not None:
+            key_field = self.attributes.get(self.key_column, self.key_column)
+            has_key = (
+                key_field in model_columns(model)
+                if is_dataclass(model) or issubclass(model, BaseModel)
+                else hasattr(model, key_field)
+            )
+
+            if has_key:
+                self.key_field = key_field
 
         if is_dataclass(model):
-            object.__setattr__(
-                self, "init_fields", frozenset(f.name for f in fields(model) if f.init)
-            )
+            self.init_fields = frozenset(f.name for f in fields(model) if f.init)
 
     def encode(self, value: V) -> dict[str, Any]:
         """Project a value to its column payload (key column excluded).
@@ -142,8 +152,10 @@ class RowCodec[V]:
                 return {self.value_column: value}
             return dict(cast(Mapping[str, Any], value))
         if issubclass(self.model, BaseModel):
-            return cast(BaseModel, value).model_dump(include=set(self.columns))
-        return {c: getattr(value, c) for c in self.columns}
+            data = cast(BaseModel, value).model_dump(include=set(self.names.values()))
+            return {c: data[a] for c, a in self.names.items() if a in data}
+
+        return {c: getattr(value, a) for c, a in self.names.items()}
 
     def decode(self, payload: Mapping[str, Any], key: Any = None) -> V:
         """Rebuild a value from a column payload (extra columns ignored), with its `key` in the `key_field`.
@@ -154,7 +166,7 @@ class RowCodec[V]:
             if self.value_column is not None:
                 return cast(V, payload[self.value_column])
             return cast(V, dict(payload))
-        data = {c: payload[c] for c in self.columns if c in payload}
+        data = {a: payload[c] for c, a in self.names.items() if c in payload}
         if self.key_field is not None and key is not None:
             data[self.key_field] = key
         if issubclass(self.model, BaseModel):
