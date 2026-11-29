@@ -1,6 +1,8 @@
 """Internal utilities shared by the modules of cbrkit, not part of the public API."""
 
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass, field
 from heapq import nlargest
 from operator import itemgetter
 from threading import Lock
@@ -17,25 +19,92 @@ RETRIES = 2
 """How often a run is planned again when the storage changed before its changes were applied."""
 
 
-_models: dict[tuple[Callable[..., Any], str, str | None], Any] = {}
-_loading = Lock()
+MAX_MODELS = 4
+"""Most models loaded by name that a process keeps, beyond which the least recently used one is released."""
+
+type _ModelKey = tuple[Callable[..., Any], str, str | None]
+
+
+def normalize_device(device: str | None) -> str | None:
+    """The device that a model loads on, with the index of the current device and the available accelerator or the CPU for None.
+
+    Without torch, the device as it is.
+    """
+    try:
+        import torch
+    except ImportError:
+        return device
+
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    resolved = torch.device(device) if device else accelerator or torch.device("cpu")
+
+    if resolved.type == "cpu":
+        return "cpu"
+
+    if resolved.index is not None:
+        return str(resolved)
+
+    current = accelerator is not None and accelerator.type == resolved.type
+    index = torch.accelerator.current_device_index() if current else 0
+
+    return f"{resolved.type}:{index}"
+
+
+@dataclass(slots=True, frozen=True)
+class ModelCache:
+    """The models loaded by name, at most `maxsize` of them, which concurrent callers share.
+
+    Loads of the same model wait for each other, while those of different models run in parallel.
+    """
+
+    maxsize: int = MAX_MODELS
+    _models: OrderedDict[_ModelKey, Any] = field(
+        default_factory=OrderedDict, init=False, repr=False
+    )
+    _locks: dict[_ModelKey, Lock] = field(default_factory=dict, init=False, repr=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+
+    def load[M](self, factory: Callable[..., M], name: str, device: str | None) -> M:
+        """The model `factory` loads by its name on the normalized `device`, loaded on the first call."""
+        key = (factory, name, normalize_device(device))
+
+        with self._lock:
+            lock = self._locks.setdefault(key, Lock())
+
+        with lock:
+            with self._lock:
+                if key in self._models:
+                    self._models.move_to_end(key)
+                    return self._models[key]
+
+            model = factory(name, device=key[2])
+
+            with self._lock:
+                self._models[key] = model
+
+                while len(self._models) > self.maxsize:
+                    evicted, _ = self._models.popitem(last=False)
+                    self._locks.pop(evicted, None)
+
+            return model
+
+    def release(self) -> None:
+        """Drops all models, which are loaded again on their next use."""
+        with self._lock:
+            self._models.clear()
+            self._locks.clear()
+
+
+MODELS = ModelCache()
+"""The models of the process, shared by every instance of the providers that load them by name."""
 
 
 def load_model[M](factory: Callable[..., M], model: M | str, device: str | None) -> M:
-    """The model `factory` loads by its name on `device`, once per process for every caller, or `model` if it is loaded.
-
-    Loads hold a lock, so concurrent callers never load the same weights twice.
-    """
+    """The model `factory` loads by its name on `device` through `MODELS`, or `model` if it is loaded."""
     if not isinstance(model, str):
         return model
 
-    with _loading:
-        key = (factory, model, device)
-
-        if key not in _models:
-            _models[key] = factory(model, device=device)
-
-        return _models[key]
+    return MODELS.load(factory, model, device)
 
 
 def encode[M](

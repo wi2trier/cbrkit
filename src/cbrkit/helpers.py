@@ -6,6 +6,8 @@ Classes deriving from a batch protocol such as `cbrkit.typing.BatchSimFunc` are 
 plain functions become ones with `batched`, and cbrkit never guesses this from the signature.
 `lazy` builds an expensive function, such as a model that loads its weights, on its first call,
 and pickles only its factory, so every worker of an executor builds its own function.
+The models that providers such as `cbrkit.sim.embed.SentenceTransformers` load by name are shared per process,
+a few at a time, until `release` drops them.
 `frozendict` is an immutable and hashable mapping that guards a casebase against accidental changes.
 Functions with effects, such as embedding and language models, are asynchronous,
 while measures and adaptations are synchronous:
@@ -44,7 +46,7 @@ from pydantic_core import (
     core_schema,
 )
 
-from ._util import get_attribute, get_name, getitem_or_getattr, next_keys
+from ._util import MODELS, get_attribute, get_name, getitem_or_getattr, next_keys
 from .typing import (
     Batched,
     BatchPairFunc,
@@ -68,6 +70,7 @@ __all__ = [
     "is_batched",
     "lazy",
     "next_keys",
+    "release",
     "replace_attributes",
     "singleton",
     "to_thread",
@@ -274,6 +277,15 @@ def lazy[**P, R](factory: Callable[[], Callable[P, R]]) -> Callable[P, R]:
         (1.0, False)
     """
     return _Lazy(factory)
+
+
+def release() -> None:
+    """Drops the models that providers loaded by name, such as those of `cbrkit.sim.embed.SentenceTransformers`.
+
+    Instances load them again on their next call.
+    Follow with `torch.cuda.empty_cache()` to return their memory to the GPU.
+    """
+    MODELS.release()
 
 
 _loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar(

@@ -31,7 +31,7 @@ class CrossEncoder(RerankFunc):
     markedly more accurate for re-ranking a retrieved candidate set than a
     bi-encoder that embeds query and documents independently.
     The weights of a model given by name are loaded on the first call,
-    once per process for every instance on the same device,
+    once per process for every instance on the same device until `cbrkit.helpers.release`,
     and the pairs are scored in a worker thread.
     Every document is scored, since the model scores them independently, so the limit of a call is ignored.
 

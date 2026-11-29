@@ -17,7 +17,7 @@ class SentenceTransformers(Asymmetric, EmbeddingFunc[str, NumpyArray]):
     """Semantic similarity using [sentence-transformers](https://www.sbert.net/)
 
     The weights of a model given by name are loaded on the first call,
-    once per process for every instance on the same device, so its `queries` share them,
+    once per process for every instance on the same device until `cbrkit.helpers.release`, so its `queries` share them,
     and the texts are encoded in a worker thread.
     Queries and documents are encoded with the prompts of the model, or with the prefixes of `Asymmetric` if set.
 
