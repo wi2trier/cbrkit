@@ -385,7 +385,7 @@ def test_sqlite_vec_host_table_reindex(tmp_path: Path) -> None:
 
 
 def test_pgvector_reindex_pages_outside_transactions(tmp_path: Path) -> None:
-    """Re-embedding walks every page without ever holding a transaction open.
+    """Re-embedding walks every page without a transaction waiting on the embedder.
 
     `reindex` is dialect-agnostic, so a host table (a JSON column standing
     in for the vector) exercises it on SQLite.
@@ -457,9 +457,10 @@ def test_pgvector_reindex_pages_outside_transactions(tmp_path: Path) -> None:
             )
 
         assert stored == {f"k{i}": [float(i)] for i in range(5)}
-        # Every row reached, in pages of two, and nothing held while embedding.
+        # Every row reached, in pages of two, and while embedding at most the
+        # write of the previous page held, which never waits on the embedder.
         assert batches == [2, 2, 1] * 2
-        assert held_while_embedding == [0] * 6
+        assert max(held_while_embedding) <= 1
         # Paged commits once per page written, atomic buffers and commits once.
         assert atomic_commits == 1
         assert paged_commits > atomic_commits

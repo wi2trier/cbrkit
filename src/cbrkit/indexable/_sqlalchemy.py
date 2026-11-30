@@ -1,5 +1,6 @@
 """Dialect-agnostic SQLAlchemy storage backend."""
 
+import asyncio
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -1032,17 +1033,30 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
     ) -> int:
         """Write the index of the rows matching `where` page by page, committing each page, and return how many it walked.
 
-        A rebuild that selects the rows still without an index resumes where an interrupted one stopped.
+        A page commits while the next one is populated, so a remote embedder never idles on the database.
+        A rebuild that selects the rows still without an index resumes where an interrupted one stopped,
+        so the page in flight still commits when populating the next one fails.
         """
         total = 0
+        writing: asyncio.Task[None] | None = None
 
-        async for rows in self._populated_pages(batch_size, where):
-            async with self.engine.begin() as conn:
-                await self._write_index(conn, rows)
+        try:
+            async for rows in self._populated_pages(batch_size, where):
+                if writing is not None:
+                    await writing
 
-            total += len(rows)
+                writing = asyncio.create_task(self._commit_index(rows))
+                total += len(rows)
+        finally:
+            if writing is not None:
+                await writing
 
         return total
+
+    async def _commit_index(self, rows: list[dict[str, Any]]) -> None:
+        """Write the index of `rows` in a transaction of its own."""
+        async with self.engine.begin() as conn:
+            await self._write_index(conn, rows)
 
     async def _populated_pages(
         self, batch_size: int, where: sa.ColumnElement[bool] | None = None
