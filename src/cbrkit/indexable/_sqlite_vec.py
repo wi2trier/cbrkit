@@ -270,7 +270,11 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         assert self.value_column is not None
         key, val, main = self.key, self.value_column, self._table.name
         shadows = [
-            ("TABLE", self.fingerprint_table_name, "(fingerprint TEXT NOT NULL)")
+            (
+                "TABLE",
+                self.fingerprint_table_name,
+                "(fingerprint TEXT NOT NULL, complete INTEGER NOT NULL)",
+            )
         ]
 
         if has_dense(self.index_type):
@@ -415,44 +419,58 @@ class SQLiteVec[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         """Rebuild the shadows in one transaction by default, keeping the old index on failure."""
         return await super(SQLiteVec, self).reindex(batch_size, atomic)
 
-    async def reconcile(self, fingerprint: str, /) -> bool:
-        """Fit the shadows to their declaration and rebuild them if they or what made the vectors changed.
+    @override
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+        """Fit the shadows to their declaration and return whether they are complete for `fingerprint`.
 
-        A missing shadow or one with a different definition is created empty,
-        invalidating the recorded fingerprint,
-        and the fingerprint is recorded only after the rebuild, so a crash at any point makes the next call rebuild again.
-        The rebuild runs in one transaction, see `reindex`.
-
-        Args:
-            fingerprint: What determines the stored vectors, such as the embedding model and its document prefix,
-                but not the code that computes them, after a change of which the host calls `reindex` itself.
-
-        Returns:
-            Whether the shadows were rebuilt.
-
-        Raises:
-            Refused: When the storage is scoped, since a rebuild writes every row.
+        A missing shadow or one with a different definition is created empty, invalidating the recorded fingerprint.
         """
-        self._require_unscoped()
         table = self.fingerprint_table_name
+        await conn.run_sync(self._create_shadows, fit=True)
+        recorded = (
+            await conn.execute(sa.text(f'SELECT fingerprint, complete FROM "{table}"'))
+        ).first()
 
-        async with self.engine.begin() as conn:
-            await conn.run_sync(self._create_shadows, fit=True)
-            recorded = await conn.scalar(sa.text(f'SELECT fingerprint FROM "{table}"'))
+        if recorded is not None and recorded[0] == fingerprint:
+            return bool(recorded[1])
 
-            if recorded == fingerprint:
-                return False
+        await self._clear_index(conn)
+        await conn.execute(sa.text(f'DELETE FROM "{table}"'))
+        await conn.execute(
+            sa.text(f'INSERT INTO "{table}" VALUES (:fingerprint, 0)'),
+            {"fingerprint": fingerprint},
+        )
 
-        _ = await self.reindex()
+        return False
 
-        async with self.engine.begin() as conn:
-            await conn.execute(sa.text(f'DELETE FROM "{table}"'))
+    @override
+    async def _complete_index(self, conn: AsyncConnection) -> None:
+        if has_sparse(self.index_type):
+            fts, key = self.fts_table_name, self.key
+            # A row written outside cbrkit after an interrupted rebuild has the
+            # entry of its trigger besides the one of the backfill, while
+            # deleting it per page would scan the unindexed key every time.
             await conn.execute(
-                sa.text(f'INSERT INTO "{table}" VALUES (:fingerprint)'),
-                {"fingerprint": fingerprint},
+                sa.text(
+                    f'DELETE FROM "{fts}" WHERE rowid NOT IN '
+                    f'(SELECT min(rowid) FROM "{fts}" GROUP BY "{key}")'
+                )
             )
 
-        return True
+        await conn.execute(
+            sa.text(f'UPDATE "{self.fingerprint_table_name}" SET complete = 1')
+        )
+
+    @override
+    def _unindexed(self) -> sa.ColumnElement[bool]:
+        """Match the rows missing from the shadows, which `_write_index` fills together."""
+        shadow = (
+            self.vec_table_name if has_dense(self.index_type) else self.fts_table_name
+        )
+        indexed = sa.table(shadow, sa.column(self.key))
+
+        # A primary key lookup per row, where `NOT IN` would scan the shadow per page.
+        return ~sa.exists().where(indexed.c[self.key] == self._table.c[self.key])
 
     async def _clear_index(self, conn: AsyncConnection) -> None:
         """Empty the `vec0` / FTS5 shadows before `reindex` fills them again."""

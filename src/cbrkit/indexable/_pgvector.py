@@ -400,52 +400,42 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             ],
         )
 
-    async def reconcile(self, fingerprint: str, /) -> bool:
-        """Fit the index columns of the table to their declaration and rebuild the vectors if what made them changed.
+    @override
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+        """Fit the index columns to their declaration, see `_fit_vector`.
 
-        A vector column of another precision than declared but of the same dimension is cast in place, keeping its vectors,
-        one of another dimension is swapped for an empty nullable one, since vectors cannot be cast across dimensions,
-        and a generated `TSVECTOR` column of another expression, such as of other configurations,
+        A generated `TSVECTOR` column of another expression, such as of other configurations,
         is created again, which PostgreSQL fills from the text.
-        The vectors are rebuilt if their column was swapped or carries another fingerprint as its comment,
-        and the fingerprint is written only after the rebuild, so a crash at any point makes the next call rebuild again.
-        The rebuild commits page by page, see `reindex`, so call it before the storage serves.
-
-        Args:
-            fingerprint: What determines the stored vectors, such as the embedding model and its document prefix,
-                but not the code that computes them, after a change of which the host calls `reindex` itself.
-
-        Returns:
-            Whether the vectors were rebuilt.
-
-        Raises:
-            Refused: When the storage is scoped, since a rebuild writes every row.
         """
-        self._require_unscoped()
+        if has_sparse(self.index_type):
+            await conn.run_sync(self._fit_tsvector)
 
-        async with self.engine.begin() as conn:
-            if has_sparse(self.index_type):
-                await conn.run_sync(self._fit_tsvector)
+        if not has_dense(self.index_type):
+            return True
 
-            if not has_dense(self.index_type):
-                return False
+        complete = await conn.run_sync(self._fit_vector, fingerprint)
 
-            if await conn.run_sync(self._fit_vector, fingerprint):
-                # Restores the indexes a cast dropped.
-                for index in self._system_indexes(self.vector_column):
-                    await conn.run_sync(index.create, checkfirst=True)
-
-                return False
-
+        if complete:
+            # Restores the indexes a cast dropped.
             for index in self._system_indexes(self.vector_column):
-                await conn.run_sync(index.drop, checkfirst=True)
+                await conn.run_sync(index.create, checkfirst=True)
 
-        _ = await self.reindex()
+        return complete
 
-        async with self.engine.begin() as conn:
-            await conn.run_sync(self._complete_vector, fingerprint)
+    @override
+    def _unindexed(self) -> sa.ColumnElement[bool]:
+        return self._table.c[self.vector_column].is_(None)
 
-        return True
+    @override
+    async def _complete_index(self, conn: AsyncConnection) -> None:
+        """Restore `NOT NULL` and build the indexes once over the filled column."""
+        name = conn.dialect.identifier_preparer.format_column(
+            self._table.c[self.vector_column]
+        )
+        await conn.run_sync(self._alter, f"ALTER COLUMN {name} SET NOT NULL")
+
+        for index in self._system_indexes(self.vector_column):
+            await conn.run_sync(index.create, checkfirst=True)
 
     def _alteration(self, dialect: sa.Dialect, change: str) -> str:
         return f"ALTER TABLE {dialect.identifier_preparer.format_table(self._table)} {change}"
@@ -480,10 +470,12 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         )
 
     def _fit_vector(self, conn: sa.Connection, fingerprint: str) -> bool:
-        """Fit the vector column to its declared type, returning whether it holds the vectors of the fingerprint.
+        """Fit the vector column to its declared type, returning whether it holds the vectors of the fingerprint for every row.
 
-        One of another precision but the same dimension is cast in place without the indexes, which `reconcile` creates again,
-        and any other is swapped for an empty nullable one.
+        One of the fingerprint keeps its vectors, cast in place if only its precision differs,
+        and any other is swapped for an empty nullable one with the fingerprint as its comment,
+        so a nullable one of the fingerprint is a rebuild in progress.
+        Unless it is complete, its indexes are dropped, so `_complete_index` builds them once over the filled column.
         """
         declared = self._table.c[self.vector_column]
         live = {
@@ -499,34 +491,29 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                 "Use the existing column name or migrate the table."
             )
 
-        held = not live["nullable"] and live.get("comment") == fingerprint
-
-        if live["type"].compile(conn.dialect) == declared.type.compile(conn.dialect):
-            return held
-
-        if _recastable(live["type"], declared.type):
-            for index in self._system_indexes(self.vector_column):
-                index.drop(conn, checkfirst=True)
-
-            conn.execute(sa.text(self._recast(declared, conn.dialect)))
-
-            return held
-
-        self._replace_column(conn, self._detached_column(declared, nullable=True))
-
-        return False
-
-    def _complete_vector(self, conn: sa.Connection, fingerprint: str) -> None:
-        """Restore `NOT NULL`, build the indexes once over the filled column, and record the fingerprint."""
-        column = self._detached_column(
-            self._table.c[self.vector_column], comment=fingerprint
+        same_type = live["type"].compile(conn.dialect) == declared.type.compile(
+            conn.dialect
         )
-        preparer = conn.dialect.identifier_preparer
-        self._alter(conn, f"ALTER COLUMN {preparer.format_column(column)} SET NOT NULL")
+
+        if live.get("comment") == fingerprint and (
+            same_type or _recastable(live["type"], declared.type)
+        ):
+            # Also those `create` built over a rebuild in progress, which the
+            # backfill would otherwise update row by row.
+            if not same_type or live["nullable"]:
+                for index in self._system_indexes(self.vector_column):
+                    index.drop(conn, checkfirst=True)
+
+            if not same_type:
+                conn.execute(sa.text(self._recast(declared, conn.dialect)))
+
+            return not live["nullable"]
+
+        column = self._detached_column(declared, nullable=True, comment=fingerprint)
+        self._replace_column(conn, column)
         conn.execute(sa.schema.SetColumnComment(column))
 
-        for index in self._system_indexes(self.vector_column):
-            index.create(conn, checkfirst=True)
+        return False
 
     def _fit_tsvector(self, conn: sa.Connection) -> None:
         """Create the generated `TSVECTOR` column again if its live expression differs from the declared one.

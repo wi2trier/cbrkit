@@ -249,6 +249,64 @@ def test_sqlalchemy_writes_prepared_rows_in_the_transaction_of_the_caller() -> N
     assert asyncio.run(main()) == {"a": "alpha"}
 
 
+def test_sqlite_vec_reconcile_resumes(tmp_path: Path) -> None:
+    """An interrupted rebuild resumes with the rows its committed pages left without vectors."""
+    pytest.importorskip("sqlite_vec")
+    pytest.importorskip("aiosqlite")
+
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    embedded: list[str] = []
+    failing = {"c": False}
+
+    async def embed(texts: Sequence[str]) -> Sequence[NumpyArray]:
+        if failing["c"] and CASES["c"] in texts:
+            raise ConnectionError
+
+        embedded.extend(texts)
+
+        return await _toy_embed(texts)
+
+    async def main() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/cases.db")
+        storage = cbrkit.indexable.SQLiteVec[str, str](
+            engine,
+            value_column="text",
+            vector_dim=6,
+            index_type="hybrid",
+            embedder=embed,
+            scope=Unscoped.TABLE,
+        )
+        await storage.create()
+        await storage.put_index(CASES)
+        embedded.clear()
+        failing["c"] = True
+
+        with pytest.raises(ConnectionError):
+            await storage.reconcile("a", batch_size=1)
+
+        # Written outside cbrkit, so its trigger indexes it for FTS5 only.
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa.text("INSERT INTO cases (key, text) VALUES ('d', 'green tree')")
+            )
+
+        failing["c"] = False
+        assert await storage.reconcile("a", batch_size=1)
+        assert not await storage.reconcile("a")
+        assert embedded == [CASES["a"], CASES["b"], CASES["c"], "green tree"]
+
+        async with engine.connect() as conn:
+            for shadow in (storage.vec_table_name, storage.fts_table_name):
+                keys = await conn.scalars(sa.text(f'SELECT key FROM "{shadow}"'))
+                assert sorted(keys) == ["a", "b", "c", "d"]
+
+        await engine.dispose()
+
+    asyncio.run(main())
+
+
 def test_sqlite_vec_host_table_reindex(tmp_path: Path) -> None:
     """Shadows are cbrkit-owned even when the data table is the host's.
 

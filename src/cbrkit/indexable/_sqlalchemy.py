@@ -147,6 +147,7 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
     The savepoint needs a driver that begins the transaction of the host itself,
     which for SQLite is `create_async_engine(..., connect_args={"autocommit": False})`.
     A subclass whose index `reindex` rebuilds sets `_reindexed`, clears the index with `_clear_index`, and writes it with `_write_index`.
+    One that `reconcile` keeps in line with a fingerprint also implements `_fit_index`, `_unindexed`, and `_complete_index`.
 
     Args:
         engine: Async engine of the database, created and disposed by the host,
@@ -376,6 +377,22 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         """Reindex hook: write the index of `rows`, whose system columns are populated. No-op by default."""
         return
 
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+        """Reconcile hook: fit the index to its declaration and return whether it is complete for `fingerprint`.
+
+        If not, it empties an index of another fingerprint and records `fingerprint` as incomplete.
+        Complete by default, since there is no index.
+        """
+        return True
+
+    def _unindexed(self) -> sa.ColumnElement[bool] | None:
+        """Reconcile hook: match the rows still without an index, all rows by default."""
+        return None
+
+    async def _complete_index(self, conn: AsyncConnection) -> None:
+        """Reconcile hook: record the index as complete once every row has one. No-op by default."""
+        return
+
     def _param_batch(self, per_row: int) -> int:
         """Rows per statement that stay under the dialect's bind-parameter cap."""
         return max(1, self._PARAM_LIMIT // per_row)
@@ -413,7 +430,9 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
 
                 if stmt is None:
                     await conn.execute(
-                        sa.delete(self._table).where(kc.in_([r[self.key] for r in chunk]))
+                        sa.delete(self._table).where(
+                            kc.in_([r[self.key] for r in chunk])
+                        )
                     )
                     stmt = sa.insert(self._table).values(chunk)
 
@@ -435,7 +454,9 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
             case "postgresql" | "sqlite":
                 insert = postgresql.insert if dialect == "postgresql" else sqlite.insert
                 stmt = insert(self._table).values(rows)
-                values = {c: stmt.excluded[c] for c in columns if c != self.key} | updates
+                values = {
+                    c: stmt.excluded[c] for c in columns if c != self.key
+                } | updates
                 target = [self._table.c[self.key]]
 
                 if not values:
@@ -444,7 +465,9 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
                 return stmt.on_conflict_do_update(index_elements=target, set_=values)
             case "mysql" | "mariadb":
                 stmt = mysql.insert(self._table).values(rows)
-                values = {c: stmt.inserted[c] for c in columns if c != self.key} | updates
+                values = {
+                    c: stmt.inserted[c] for c in columns if c != self.key
+                } | updates
                 return stmt.on_duplicate_key_update(
                     values or {self.key: self._table.c[self.key]}
                 )
@@ -954,36 +977,86 @@ class SQLAlchemy[K: Hashable, V = Mapping[str, Any]](
         if not self._reindexed:
             return 0
 
-        assert self.value_column is not None
-        buffered: list[dict[str, Any]] = []
-        total = 0
-
         if not atomic:
             async with self.engine.begin() as conn:
                 await self._clear_index(conn)
 
-        async for page in self._iter_pages(
-            self._table.c[self.value_column], batch_size=batch_size
-        ):
-            rows = [{self.key: k, self.value_column: v} for k, v in page]
-            await self._populate_system_columns(rows)
-            total += len(rows)
+            return await self._backfill(batch_size=batch_size)
 
-            if atomic:
-                buffered.extend(rows)
-                continue
+        buffered: list[dict[str, Any]] = []
 
+        async for rows in self._populated_pages(batch_size):
+            buffered.extend(rows)
+
+        async with self.engine.begin() as conn:
+            await self._clear_index(conn)
+
+            if buffered:
+                await self._write_index(conn, buffered)
+
+        return len(buffered)
+
+    async def reconcile(self, fingerprint: str, /, batch_size: int = 1000) -> bool:
+        """Fit the index to its declaration and rebuild it if what made it changed, resuming an interrupted rebuild.
+
+        A changed fingerprint empties the index and is recorded as incomplete until every row is indexed again,
+        so the next call after an interrupted rebuild indexes only the rows still without an index.
+        The rebuild commits page by page, so call it before the storage serves.
+
+        Args:
+            fingerprint: What determines the index, such as the embedding model and its document prefix,
+                but not the code that computes it, after a change of which the host calls `reindex` itself.
+            batch_size: Rows read and indexed per page of the rebuild.
+
+        Returns:
+            Whether the index was rebuilt.
+
+        Raises:
+            Refused: When the storage is scoped, since a rebuild writes every row.
+        """
+        self._require_unscoped()
+
+        async with self.engine.begin() as conn:
+            if await self._fit_index(conn, fingerprint):
+                return False
+
+        _ = await self._backfill(self._unindexed(), batch_size)
+
+        async with self.engine.begin() as conn:
+            await self._complete_index(conn)
+
+        return True
+
+    async def _backfill(
+        self, where: sa.ColumnElement[bool] | None = None, batch_size: int = 1000
+    ) -> int:
+        """Write the index of the rows matching `where` page by page, committing each page, and return how many it walked.
+
+        A rebuild that selects the rows still without an index resumes where an interrupted one stopped.
+        """
+        total = 0
+
+        async for rows in self._populated_pages(batch_size, where):
             async with self.engine.begin() as conn:
                 await self._write_index(conn, rows)
 
-        if atomic:
-            async with self.engine.begin() as conn:
-                await self._clear_index(conn)
-
-                if buffered:
-                    await self._write_index(conn, buffered)
+            total += len(rows)
 
         return total
+
+    async def _populated_pages(
+        self, batch_size: int, where: sa.ColumnElement[bool] | None = None
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Yield the key and value of the rows matching `where` page by page, their system columns populated."""
+        assert self.value_column is not None
+
+        async for page in self._iter_pages(
+            self._table.c[self.value_column], where=where, batch_size=batch_size
+        ):
+            rows = [{self.key: k, self.value_column: v} for k, v in page]
+            await self._populate_system_columns(rows)
+
+            yield rows
 
     async def stream_rows(
         self, batch_size: int = 1000
