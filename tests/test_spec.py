@@ -5,6 +5,7 @@ import dataclasses
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
@@ -623,6 +624,36 @@ def test_file_storage_writes_the_file(tmp_path):
 
     assert path.read_text() == "id,price\na,1\nb,2\n"
     assert asyncio.run(storage.get_index())["b"]["price"] == 2
+
+
+async def test_csv_patch_checks_headers_and_keeps_new_flags_boolean(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cases.csv"
+    path.write_text("x,x\n1,2\n")
+    storage = cbrkit.io.FileStorage(path=path, source=cbrkit.io.Source(format="csv"))
+    patch = Patch[int, dict[str, bool]](add=[{"flag": True}], expected=None)
+
+    with pytest.raises(cbrkit.errors.Refused, match="Duplicate"):
+        await storage.patch_index(patch)
+
+    path.write_text("x\n1\n")
+    await storage.patch_index(patch)
+    cases = await storage.get_index()
+
+    assert cases[0]["flag"] is None
+    assert cases[1]["flag"] is True
+
+
+@pytest.mark.parametrize("data", ["[1]", '{"a": 1}'])
+async def test_empty_json_preserves_key_type(tmp_path: Path, data: str) -> None:
+    path = tmp_path / "cases.json"
+    path.write_text(data)
+    source = cbrkit.io.detect(path)
+    storage = cbrkit.io.FileStorage(path=path, source=source)
+    await storage.patch_index(Patch(delete=await storage.get_keys(), expected=None))
+
+    assert cbrkit.io.detect(path).keys is source.keys
 
 
 def test_file_storages_on_one_file_serialize_their_writes(tmp_path):

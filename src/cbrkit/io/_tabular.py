@@ -68,8 +68,25 @@ class Polars(Mapping[Any, dict[str, Any]]):
         return self.df.height
 
 
-def parse_csv(data: bytes, rows: int | None = None) -> pl.DataFrame:
+def _csv_columns(lines: Iterator[str]) -> list[str]:
+    """The first nonempty row, before Polars can rename duplicate columns."""
+    try:
+        columns = next((row for row in csv.reader(lines) if row), [])
+    except csv.Error as exc:
+        raise Refused(f"Invalid CSV header: {exc}") from exc
+
+    if len(set(columns)) != len(columns):
+        raise Refused("Duplicate CSV column names")
+
+    return columns
+
+
+def parse_csv(
+    data: bytes, rows: int | None = None, as_text: str | None = None
+) -> pl.DataFrame:
     r"""The rows of a CSV file, typed, but an integer column whose numbers would not write back its text stays text.
+
+    The `as_text` column is not typed but read as text, such as the key column of string keys.
 
     An empty file, which `dump_csv` writes for no rows, has no rows.
     A value of another type than the first rows have is typed by all rows.
@@ -79,16 +96,29 @@ def parse_csv(data: bytes, rows: int | None = None) -> pl.DataFrame:
         ('007', 20.5)
         >>> parse_csv(b"\n").height
         0
+        >>> parse_csv(b"id\n123\n", as_text="id").row(0)
+        ('123',)
     """
     if not data.strip():
         return pl.DataFrame()
 
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline="") as stream:
+        _csv_columns(stream)
+
+    overrides = None if as_text is None else {as_text: pl.String}
+
     try:
-        typed = pl.read_csv(data, try_parse_dates=True, n_rows=rows)
+        typed = pl.read_csv(
+            data, try_parse_dates=True, n_rows=rows, schema_overrides=overrides
+        )
     except pl.exceptions.ComputeError:
         # Types are inferred from the first rows, the cheap case, so a later value of another type needs all of them.
         typed = pl.read_csv(
-            data, try_parse_dates=True, n_rows=rows, infer_schema_length=None
+            data,
+            try_parse_dates=True,
+            n_rows=rows,
+            schema_overrides=overrides,
+            infer_schema_length=None,
         )
     integers = [name for name, dtype in typed.schema.items() if dtype.is_integer()]
 
@@ -248,7 +278,7 @@ def patch_records(
             ]
         ).encode()
 
-    columns = next(csv.reader(io.StringIO(header or "", newline="")), [])
+    columns = _csv_columns(io.StringIO(header or "", newline=""))
     added = list(
         dict.fromkeys(
             column
@@ -259,22 +289,24 @@ def patch_records(
         )
     )
 
-    def extended(span: str, cells: Sequence[Any]) -> str:
-        if not cells:
+    def extended(span: str, suffix: str) -> str:
+        if not added:
             return terminated(span)
 
-        body = span.rstrip("\r\n")
+        return span.rstrip("\r\n") + suffix
 
-        return body + "," + _csv_line(cells, ending)
-
+    padding = "," * len(added) + ending
     rows = [
-        extended(kept[key], [""] * len(added))
+        extended(kept[key], padding)
         if key in kept
         else _csv_line(
             [fields(key).get(column) for column in [*columns, *added]], ending
         )
         for key in order
     ]
-    head = extended(header, added) if header is not None else _csv_line(added, ending)
+    head = _csv_line(added, ending)
+
+    if header is not None:
+        head = extended(header, "," + head)
 
     return (bom + head + "".join(rows)).encode()

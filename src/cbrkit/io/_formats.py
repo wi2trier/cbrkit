@@ -36,8 +36,8 @@ __all__ = [
 ]
 
 
-def _jsonl(data: bytes, rows: int | None = None) -> list[Any]:
-    """The records of a JSONL file, of which at most `rows` are read."""
+def _jsonl(data: bytes, rows: int | None = None, as_text: str | None = None) -> list[Any]:
+    """The records of a JSONL file, of which at most `rows` are read, whose values are typed already."""
     lines = (line for line in io.BytesIO(data) if line.strip())
 
     return [load_json(line) for line in islice(lines, rows)]
@@ -209,8 +209,12 @@ def _parquet_size(data: bytes) -> int:
     return rows * len(frame.collect_schema()) * _CELL_BYTES
 
 
-def _xlsx(data: bytes, rows: int | None = None) -> pl.DataFrame:
+def _xlsx(
+    data: bytes, rows: int | None = None, as_text: str | None = None
+) -> pl.DataFrame:
     """Reads the first sheet of a workbook with calamine, which allocates every cell of the rows and columns that its values reach.
+
+    The `as_text` column is read as text.
 
     Only the size that the workbook declares to unpack to is bounded, see `_xlsx_size`,
     so a host that decodes untrusted workbooks should do so in a memory-limited worker.
@@ -220,7 +224,9 @@ def _xlsx(data: bytes, rows: int | None = None) -> pl.DataFrame:
 
     try:
         return pl.read_excel(
-            data, read_options=None if rows is None else {"n_rows": rows}
+            data,
+            read_options=None if rows is None else {"n_rows": rows},
+            schema_overrides=None if as_text is None else {as_text: pl.String},
         )
     except FastExcelError as exc:
         raise ValueError(str(exc)) from exc
@@ -233,9 +239,11 @@ def _text(case: Any) -> bytes:
     return case.encode()
 
 
-def _whole[T](parse: Callable[[bytes], T]) -> Callable[[bytes, int | None], T]:
+def _whole[T](
+    parse: Callable[[bytes], T],
+) -> Callable[[bytes, int | None, str | None], T]:
     """A parser that cannot stop early, so it reads every row whatever the limit."""
-    return lambda data, rows=None: parse(data)
+    return lambda data, rows=None, as_text=None: parse(data)
 
 
 @dataclass(slots=True, frozen=True)
@@ -244,23 +252,22 @@ class Format:
 
     Args:
         suffixes: File suffixes of the format, the first one is canonical.
-        parse: Reads the document of a file, of which at most the given number of rows if it can stop early.
+        parse: Reads the document of a file, of which at most the given number of rows if it can stop early,
+            and a column that is read as text instead of typed, if the format infers types.
         serialize: Writes a document, None for read-only formats.
         mappings: Whether a document may be a mapping, otherwise it is a list of records.
         decoded: The most bytes that a file of a packed format decodes to, known before it is decoded,
             None for a format that is not packed.
         patchable: Whether a write keeps the untouched records of a file verbatim, see `cbrkit.io._tabular.patch_records`.
-        exact: Whether a file loads as the cases that were written, unlike those of YAML or CSV that change the types of values.
         diffable: Whether a person reviews what is written as a text diff, which a binary or lossy format does not offer.
     """
 
     suffixes: tuple[str, ...]
-    parse: Callable[[bytes, int | None], Any]
+    parse: Callable[[bytes, int | None, str | None], Any]
     serialize: Callable[[Any], bytes] | None = None
     mappings: bool = False
     decoded: Callable[[bytes], int] | None = None
     patchable: bool = False
-    exact: bool = False
     diffable: bool = False
 
     @property
@@ -281,7 +288,6 @@ FORMATS: Mapping[FormatName, Format] = {
         _whole(load_json),
         lambda document: dump_json(document, indent=True),
         mappings=True,
-        exact=True,
         diffable=True,
     ),
     "jsonl": Format(
@@ -289,12 +295,11 @@ FORMATS: Mapping[FormatName, Format] = {
         _jsonl,
         lambda rows: b"".join(dump_json(row) + b"\n" for row in rows),
         patchable=True,
-        exact=True,
         diffable=True,
     ),
     "parquet": Format(
         (".parquet",),
-        lambda data, rows=None: pl.read_parquet(data, n_rows=rows),
+        lambda data, rows=None, as_text=None: pl.read_parquet(data, n_rows=rows),
         _parquet,
         decoded=_parquet_size,
     ),
@@ -418,6 +423,7 @@ def parse_cases(
     data: bytes,
     key_column: str | None = None,
     limits: Limits = Limits(),
+    text_keys: bool = False,
 ) -> Mapping[Any, Any]:
     """Parses the cases of the content of a file in one of the formats.
 
@@ -428,6 +434,7 @@ def parse_cases(
         limits: Most cases the file may hold, the formats that can stop early read one more at most,
             and most bytes it may decode to, checked before it is parsed with `decoded_size`,
             and again as decoded for a table, whose cells may repeat a value that it stores once.
+        text_keys: Whether the keys are strings, so a table reads its key column as text instead of inferring its type.
 
     Raises:
         cbrkit.errors.Refused: If no format has the suffix of the file, its content is malformed,
@@ -440,7 +447,9 @@ def parse_cases(
 
     with malformed(name):
         document = parse(
-            data, None if limits.max_cases is None else limits.max_cases + 1
+            data,
+            None if limits.max_cases is None else limits.max_cases + 1,
+            key_column if text_keys else None,
         )
 
     return document_cases(name, document, key_column, limits)
@@ -481,7 +490,11 @@ def serialize_document(name: FormatName, document: Any) -> bytes:
 
 
 def dump_cases(
-    name: FormatName, casebase: Casebase[Any, Any], key_column: str | None = None
+    name: FormatName,
+    casebase: Casebase[Any, Any],
+    key_column: str | None = None,
+    *,
+    key_type: type[int | str] = int,
 ) -> bytes:
     r"""Writes a case base in a format, the counterpart of `parse_cases`.
 
@@ -501,7 +514,7 @@ def dump_cases(
     if (
         key_column is None
         and FORMATS[name].mappings
-        and all(isinstance(k, str) for k in casebase)
+        and (all(isinstance(k, str) for k in casebase) if casebase else key_type is str)
     ):
         return serialize_document(name, dict(casebase))
 

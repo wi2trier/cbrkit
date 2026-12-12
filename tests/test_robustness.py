@@ -18,7 +18,7 @@ import cbrkit
 from cbrkit._shared.files import atomic_write
 from cbrkit.errors import Refused
 from cbrkit.limits import Limits
-from cbrkit.typing import Batch, Selection
+from cbrkit.typing import Batch, Patch, Selection
 
 equality = cbrkit.sim.generic.Equality()
 
@@ -126,6 +126,18 @@ def test_yaml_keeps_entries_across_documents(tmp_path):
 
     with pytest.raises(Refused):
         cbrkit.io.load(path)
+
+
+def test_csv_patch_to_a_numeric_string_key_reads_back(tmp_path):
+    path = tmp_path / "cases.csv"
+    path.write_text("id,price\nx,1\n")
+    source = cbrkit.io.Source(format="csv", key_column="id")
+    storage = cbrkit.io.FileStorage(path=path, source=source)
+    patch = Patch[str, dict[str, int]](delete=["x"], upsert={"123": {"price": 1}}, expected=None)
+
+    asyncio.run(storage.patch_index(patch))
+
+    assert dict(cbrkit.io.load(path, source)) == {"123": {"id": "123", "price": 1}}
 
 
 @pytest.mark.parametrize("format", ["csv", "json", "jsonl", "parquet", "yaml"])

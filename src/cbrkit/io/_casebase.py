@@ -141,11 +141,6 @@ class Source(Model):
         return self.format != "bpmn" and FORMATS[self.format].patchable
 
     @property
-    def exact(self) -> bool:
-        """Whether the file loads as the cases that were written, see `Format.exact`."""
-        return self.format != "bpmn" and FORMATS[self.format].exact
-
-    @property
     def diffable(self) -> bool:
         """Whether what is written is a text that a person reviews as a diff, see `Format.diffable`.
 
@@ -458,7 +453,7 @@ def _detect(
     limits.check_bytes(decoded_size(name, data))
 
     with malformed(name):
-        document = FORMATS[format].parse(data, None)
+        document = FORMATS[format].parse(data, None, None)
 
     if not isinstance(document, Mapping):
         return Source(format=format), document
@@ -572,7 +567,7 @@ def _load(
         return {name: _decode(name, data, source)}
 
     if document is None:
-        cases = parse_cases(name, data, source.key_column, limits)
+        cases = parse_cases(name, data, source.key_column, limits, source.keys is str)
     else:
         cases = document_cases(name, document, source.key_column, limits)
 
@@ -623,7 +618,11 @@ def file_contents(
     if not source.folder:
         plain = {key: _plain(case) for key, case in casebase.items()}
 
-        return {path: dump_cases(source.format, plain, source.key_column)}
+        return {
+            path: dump_cases(
+                source.format, plain, source.key_column, key_type=source.keys
+            )
+        }
 
     root = path.resolve()
     files: dict[Path, bytes | None] = {}

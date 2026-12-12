@@ -1,6 +1,6 @@
 """Render case base changes as files and write them to a single file."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -178,8 +178,9 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
     It reloads the cases whenever the stamp of the file, its modification time and size, changed,
     and writes by replacing the file atomically, keeping the records that a mutation leaves alone verbatim where the format can.
     The lock is shared by every storage on the same file in this process and serializes their writers,
-    while a write of another process is detected by the stamp at best,
-    so a write refuses with `cbrkit.errors.Conflict` if the file changed since the cases it plans on were loaded.
+    and a write refuses with `cbrkit.errors.Conflict` if the file changed since the cases it plans on were loaded.
+    Writers in several processes are not supported, since a write of another process that lands
+    between this check and the replacement is lost, so only one process may write a file.
     A write refuses with `cbrkit.errors.Refused` if the file would exceed `limits.max_cases` or `limits.max_bytes`.
     A missing file holds no cases and is created by the first write.
     Its methods run the file I/O in a worker thread of the default pool of anyio.
@@ -247,11 +248,6 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
     async def get_index(self) -> Casebase[Any, Any]:
         """The current cases."""
         return await anyio.to_thread.run_sync(self._read)
-
-    @override
-    async def get_keys(self) -> Collection[Any]:
-        """The keys of the current cases."""
-        return (await anyio.to_thread.run_sync(self._read)).keys()
 
     def _patch(self, patch: Patch[Any, Any]) -> Sequence[Any]:
         with self._lock:
