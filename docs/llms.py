@@ -1,7 +1,4 @@
-"""Prints the llms.txt of the documentation: the module map with the summaries of all public names.
-
-Run with `CBRKIT_EAGER_IMPORTS=1`, so the lazy exports of the installed extras are listed too.
-"""
+"""Prints the llms.txt of the documentation: the module map with the summaries of all public names."""
 
 import inspect
 import pkgutil
@@ -49,7 +46,7 @@ def main() -> None:
     print(f"# CBRkit\n\n> {metadata('cbrkit')['Summary']}")
     print(
         "\nEvery module documents its details with tested examples,"
-        " and every name has one public path, the export of its package."
+        " and every name is exported by its package."
     )
 
     for module in modules():

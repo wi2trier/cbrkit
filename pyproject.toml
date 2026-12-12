@@ -32,7 +32,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "filelock>=4,<5",
+  "anyio>=4,<5",
   "griffelib>=2,<3",
   "numpy>=2,<3",
   "orjson>=3,<4",
@@ -58,7 +58,7 @@ http = ["httpx2>=2,<3"]
 pydantic-ai = ["pydantic-ai-slim>=2,<3"]
 
 # NLP / text processing
-bm25 = ["bm25s[core,stem,indexing]>=0.3,<1"]
+bm25 = ["bm25s[stem,indexing]>=0.3,<1"]
 
 # ML / embeddings
 transformers = ["sentence-transformers>=6,<7"]
@@ -70,7 +70,6 @@ graphviz = ["pygraphviz>=2,<3"]
 
 # Data
 fastexcel = ["fastexcel>=0.21,<1"]
-lancedb = ["lancedb>=0.41,<1"]
 pgvector = ["pgvector>=0.5,<1", "cbrkit[sql]"]
 sql = ["sqlalchemy[asyncio]>=2,<3"]
 sqlite-vec = ["sqlite-vec>=0.1,<1", "aiosqlite>=0.22,<1", "cbrkit[sql]"]
@@ -78,16 +77,16 @@ zvec = ["zvec>=0.8,<1"]
 
 # Entry points
 api = [
-    "fastapi>=0.165,<1",
-    "uvicorn>=0.54,<1",
-    "cbrkit[cli]",
+  "fastapi>=0.165,<1",
+  "uvicorn>=0.54,<1",
+  "cbrkit[cli]",
 ]
 cli = ["typer>=0.29,<1"]
 mcp = ["fastmcp>=4,<5", "cbrkit[cli]"]
 
 # Bundle
 all = [
-  "cbrkit[api,bm25,bpmn,cli,fastexcel,graphs,graphviz,http,lancedb,mcp,pgvector,pydantic-ai,sql,sqlite-vec,transformers,zvec]",
+  "cbrkit[api,bm25,bpmn,cli,fastexcel,graphs,graphviz,http,mcp,pgvector,pydantic-ai,sql,sqlite-vec,transformers,zvec]",
 ]
 
 [dependency-groups]
@@ -99,6 +98,9 @@ test = ["pytest>=9,<10", "pytest-cov>=7,<8"]
 requires = ["uv-build>=0.13,<1"]
 build-backend = "uv_build"
 
+[tool.basedpyright]
+ignore = ["src/cbrkit/model/graph/_bpmn_schema"]
+
 [tool.pytest]
 addopts = [
   "--cov=src/cbrkit",
@@ -109,19 +111,23 @@ addopts = [
 ]
 doctest_optionflags = ["ELLIPSIS", "IGNORE_EXCEPTION_DETAIL", "NORMALIZE_WHITESPACE"]
 testpaths = ["README.md", "src", "tests"]
-
-[tool.basedpyright]
-ignore = ["src/cbrkit/model/graph/_bpmn_schema"]
+anyio_mode = "auto"
 
 [tool.ruff]
 extend-exclude = ["src/cbrkit/model/graph/_bpmn_schema"]
 
 [tool.ruff.lint]
-# lazy exports live in `if TYPE_CHECKING:` blocks that `cbrkit._lazy` resolves at runtime
+# lazy exports live in `if TYPE_CHECKING:` blocks that `cbrkit._shared.lazy` resolves at runtime
 ignore = ["TC004"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["cbrkit.limits.Limits"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.ty.environment]
+extra-paths = ["typings"]
 
 [tool.ty.src]
 exclude = ["src/cbrkit/model/graph/_bpmn_schema"]

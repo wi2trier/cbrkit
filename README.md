@@ -49,7 +49,7 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 - `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP.
 - `cbrkit.eval`: Retrieval metrics such as precision, recall, and nDCG as typed objects.
 - `cbrkit.model`, `cbrkit.typing`, `cbrkit.errors`, `cbrkit.helpers`, `cbrkit.schema`: Result models, protocols for custom functions, exceptions, helpers, and the serialized forms of all functions as immutable `Family` sets of dataclasses.
-A `Family` is an immutable set of serializable dataclasses that share a `kind` tag, which validates and serializes its members by that tag and builds the JSON Schema offering all of them.
+  A `Family` is an immutable set of serializable dataclasses that share a `kind` tag, which validates and serializes its members by that tag and builds the JSON Schema offering all of them.
 
 Classes use CapWords names with all-caps acronyms (`Levenshtein`, `HTTP`, `BM25`), and functions use snake_case.
 Functions with effects, such as storages, embedders, language models and rerankers, are asynchronous, while measures and adaptations are synchronous and pure.

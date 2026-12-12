@@ -25,7 +25,7 @@ def _needs_missing_extra(path: Path) -> bool:
         for name in _imports(node)
     }
 
-    return any(root in EXTRAS and find_spec(root) is None for root in roots)
+    return any(root in EXTRAS.mapping and find_spec(root) is None for root in roots)
 
 
 def pytest_ignore_collect(collection_path: Path) -> bool | None:
