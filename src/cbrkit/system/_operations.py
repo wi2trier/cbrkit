@@ -31,21 +31,21 @@ Example:
 """
 
 import inspect
-from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field, make_dataclass
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
 
 from .._shared.docstrings import parse_docstring, with_signature
+from .._shared.family import Family, scope
 from .._shared.models import Runtime
 from ..errors import Refused
 from ..maintain import Maintainer
-from ..model import Changes, Hit, Review, SerializedFloat
 from ..retain import Retainer
-from ..spec import Config, case_model
-from ..typing import Add, Remove, Update
+from ..spec._cases import model_from_measure
+from ..typing import PairFunc
 from ._describe import Description
 from .core import Outcome, Plan, System
 
@@ -176,9 +176,9 @@ class Definition:
         if not self.enabled(system):
             raise Refused(f"The case base does not enable {self.name}")
 
-        config = system.specification
+        measure = system.specification.measure
         typed = _typed(
-            _Shape(config, id(config), system.limits.max_limit, system.key_type)
+            _Shape(measure, id(measure), system.limits.max_limit, system.key_type)
         )[self.name]
         planner = None if self.planner is None else self.planner(system)
         read_only = planner is None or system.limits.dry_run
@@ -309,58 +309,6 @@ class Operation:
         return await self.definition.plan(self.system, **arguments)
 
 
-def _concrete(generic: type[BaseModel], **fields: Any) -> type[BaseModel]:
-    """The model `generic` with concrete types of its fields, named like it, whose type arguments the fields leave out."""
-    return create_model(generic.__name__, __base__=generic, **fields)
-
-
-def _record(generic: type, **fields: Any) -> type:
-    """The dataclass `generic` with concrete types of some fields, named like it and documented by it.
-
-    Like `_concrete`, it keeps the type arguments out of the names of OpenAPI and MCP schemas,
-    which pydantic derives from the arguments of a generic dataclass and cannot be renamed.
-    """
-    concrete = make_dataclass(
-        generic.__name__,
-        list(fields.items()),
-        bases=(generic,),
-        kw_only=True,
-        frozen=True,
-    )
-    concrete.__doc__ = generic.__doc__
-
-    return concrete
-
-
-def _outcome(key: type, case: type[BaseModel]) -> type[BaseModel]:
-    """The `Outcome` with the cases of a specification, of concrete models named like their classes.
-
-    A parametrized generic model would be named with its type arguments in OpenAPI and MCP schemas,
-    such as `Hit_int_Case_Float_`.
-    """
-    change = (
-        _record(Add, key=key | None, value=case)
-        | _record(Update, key=key, value=case)
-        | _record(Remove, key=key)
-    )
-    hit = _record(Hit, key=key, value=case, score=SerializedFloat)
-    review = _concrete(Review, key=(Annotated[Any, Runtime(key)], ...))
-    changes = _concrete(
-        Changes,
-        items=(
-            Sequence[Annotated[Any, Runtime(change), Field(discriminator="op")]],
-            (),
-        ),
-        reviews=(Sequence[Annotated[Any, Runtime(review)]], ()),
-    )
-
-    return _concrete(
-        Outcome,
-        hits=(Sequence[Annotated[Any, Runtime(hit)]], ()),
-        changes=(changes | None, None),
-    )
-
-
 def plain(value: Any) -> Any:
     """The models of the cases of a request as the plain cases that a system takes, leaving out what was not set."""
     if isinstance(value, BaseModel):
@@ -374,16 +322,15 @@ def plain(value: Any) -> Any:
 
 @dataclass(slots=True, frozen=True)
 class _Shape:
-    """What the models of the operations derive from: a configuration by its identity, the maximal limit, and the type of the keys.
+    """Keep the measure alive and compare by identity, since measures can be unhashable."""
 
-    The cache keeps the configuration alive, so its identity stays unique.
-    The systems of a loaded case base share their configuration, see `System.from_loaded`.
-    """
-
-    config: Config = field(compare=False)
+    measure: PairFunc[Any, Any] = field(compare=False)
     ident: int
     max_limit: int
     key_type: type
+    families: frozenset[Family] = field(
+        default_factory=lambda: frozenset(scope().values())
+    )
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -396,10 +343,10 @@ class _Typed:
 
 @lru_cache(maxsize=32)
 def _typed(shape: _Shape) -> dict[str, _Typed]:
-    """The typed signatures of every operation, built once for the systems of a configuration since pydantic models are costly to create."""
-    stored = case_model(shape.config, stored=True)
+    """Build the signatures once per measure, key type, maximum limit, and extension scope."""
+    stored = model_from_measure(shape.measure, stored=True)
     types: dict[str, Any] = {
-        "query": case_model(shape.config),
+        "query": model_from_measure(shape.measure),
         # solutions are stored, so they may hold attributes without a measure
         "solutions": list[Annotated[Any, Runtime(stored)]],
         "limit": Annotated[int, Field(ge=1, le=shape.max_limit)],
@@ -408,10 +355,12 @@ def _typed(shape: _Shape) -> dict[str, _Typed]:
             Annotated[Any, Runtime(shape.key_type)], Annotated[int, Field(ge=0)]
         ],
     }
-    outcomes = {False: _outcome(shape.key_type, stored), True: _outcome(int, stored)}
+    outcome = cast(type[BaseModel], Outcome.__class_getitem__((shape.key_type, JsonValue)))
 
     return {
-        definition.name: _signature(definition, types, outcomes[definition.positions])
+        definition.name: _signature(
+            definition, types, Outcome[int, JsonValue] if definition.positions else outcome
+        )
         for definition in OPERATIONS
     }
 
@@ -420,7 +369,7 @@ def operations(system: System[Any, Any]) -> list[Operation]:
     """The operations that a system enables, typed with the models of the cases of its configuration.
 
     An operation is enabled if the system has the phase that it runs, and for retain and maintain a storage that it can write.
-    The models are built once for the systems that share a configuration and the limit, which a host may call it for every request.
+    Systems with the same measure, key type, maximum limit, and extension scope share the models.
 
     Args:
         system: The system that runs the operations.

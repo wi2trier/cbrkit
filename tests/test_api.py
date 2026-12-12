@@ -68,10 +68,12 @@ def test_writes_need_a_token_and_a_json_body():
 def test_routes_follow_the_specification():
     api = client(retain=None)
     schema = api.get("/openapi.json").json()
-    request = schema["components"]["schemas"]["Case"]
+    models = schema["components"]["schemas"]
+    changes = models["Changes_int_JsonValue_"]["properties"]["items"]["items"]
 
-    assert set(request["properties"]) == {"price", "fuel"}
-    assert all(name.isalnum() for name in schema["components"]["schemas"])
+    assert set(models["Case"]["properties"]) == {"price", "fuel"}
+    assert changes["discriminator"]["propertyName"] == "op"
+    assert "key" not in models["Add_int_JsonValue_"]["required"]
     assert "/retrieve" in schema["paths"] and "/retain" not in schema["paths"]
     assert (
         api.post("/retrieve", json={"query": {"price": 19}, "limit": 1}).json()["hits"][

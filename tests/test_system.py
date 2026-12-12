@@ -4,10 +4,10 @@ import asyncio
 import io
 import itertools
 from collections.abc import Collection, Sequence
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any, ClassVar
 from uuid import UUID
 
 import numpy as np
@@ -20,6 +20,7 @@ import cbrkit
 from cbrkit import spec
 from cbrkit.indexable import Dense
 from cbrkit.indexable._retriever import VectorStorageRetriever
+from cbrkit.schema import Family, using
 from cbrkit.system import Description, Outcome, System, operations
 from cbrkit.system._describe import describe
 
@@ -505,6 +506,53 @@ def test_loaded_keeps_cases_for_the_cache():
     )
 
 
+async def test_operation_schemas_share_the_measure_key_type_and_limit() -> None:
+    shared = config()
+    storage = cbrkit.indexable.InMemory({0: CASES[0]}, key_type=int)
+    other = cbrkit.indexable.InMemory({1: CASES[1]}, key_type=int)
+    first = operations(System.from_config(shared, storage))[1]
+    second = operations(System.from_config(shared, other))[1]
+
+    assert first.request is second.request
+    assert first.returns is second.returns
+
+    for operation, key in ((first, 0), (second, 1)):
+        outcome = await operation.function(query=CASES[0])
+
+        assert isinstance(outcome, Outcome) and outcome.hits[0].key == key
+
+    for system in (
+        System.from_config(config(), storage),
+        System.from_config(shared, storage, limits=spec.Limits(max_limit=1)),
+        System.from_config(shared, cbrkit.indexable.InMemory(key_type=str)),
+    ):
+        assert operations(system)[1].request is not first.request
+
+
+def test_operation_schemas_respect_scoped_value_types() -> None:
+    class Typed(cbrkit.sim.generic.Equality):
+        value_type: ClassVar = Annotated[
+            Any, Family("pooling", (cbrkit.sim.pooling.Mean,), register=False)
+        ]
+
+    measure = Typed()
+    system = System(
+        config=config(measure=measure),
+        storage=cbrkit.indexable.InMemory(key_type=int),
+        retriever=cbrkit.retrieve.Retriever(measure=measure),
+    )
+    plain = operations(system)[1].request
+    query = {"query": {"kind": "max"}}
+
+    with pytest.raises(ValidationError):
+        plain.model_validate(query)
+
+    with using(Family("pooling", (cbrkit.sim.pooling.Max,), register=False)):
+        operations(system)[1].request.model_validate(query)
+
+    assert operations(system)[1].request is plain
+
+
 def test_planned_changes_are_applied_as_planned_unless_the_cases_changed():
     storage = cbrkit.indexable.InMemory({**CASES, 3: CASES[0]}, key_type=int)
     system = replace(
@@ -523,13 +571,44 @@ def test_planned_changes_are_applied_as_planned_unless_the_cases_changed():
     plan = asyncio.run(system.plan_maintain())
     applied = asyncio.run(system.apply(plan))
 
-    assert applied.changes is not None and plan.outcome.changes is not None
-    assert (
-        applied.changes.applied and applied.changes.items == plan.outcome.changes.items
-    )
+    assert applied.changes is not None and applied.changes.applied
+    assert applied.changes.items == plan.changes.items
 
     with pytest.raises(ValueError, match="applied already"):
         asyncio.run(system.apply(plan))
+
+
+async def test_plan_cannot_be_redirected_or_replayed_after_cancellation() -> None:
+    class Cancelled(cbrkit.indexable.InMemory[int, str]):
+        async def patch_index(
+            self, patch: cbrkit.typing.Patch[int, str], /
+        ) -> Sequence[int]:
+            await super().patch_index(patch)
+
+            raise asyncio.CancelledError
+
+    storage = Cancelled(key_type=int)
+    system = System(
+        storage=storage,
+        retriever=cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality()),
+        retainer=cbrkit.retain.Retainer(),
+    )
+    plan = await system.plan_retain("a", ["b"])
+
+    for name in ("changes", "snapshot", "storage"):
+        with pytest.raises(FrozenInstanceError):
+            setattr(plan, name, None)
+
+    with pytest.raises(ValueError, match="another storage"):
+        await replace(system, storage=Cancelled(key_type=int)).apply(plan)
+
+    with pytest.raises(asyncio.CancelledError):
+        await system.apply(plan)
+
+    with pytest.raises(ValueError, match="applied already"):
+        await system.apply(plan)
+
+    assert await storage.get_index() == {0: "b"}
 
 
 def test_retain_batches_and_forget_stay_within_the_limits():
@@ -781,13 +860,19 @@ def test_operations_serialize_stored_cases_that_do_not_fit_the_model():
     system = System.from_config(
         config(),
         cbrkit.indexable.InMemory(
-            CASES | {3: {"price": "abc", "fuel": "gas"}}, key_type=int
+            CASES | {3: {"price": "abc", "fuel": "gas", "extra": True}}, key_type=int
         ),
     )
     retrieve = next(op for op in operations(system) if op.name == "retrieve")
     outcome = asyncio.run(retrieve.run({"query": {"fuel": "gas"}, "limit": 1}))
 
-    assert outcome.model_dump(mode="json")["hits"][0]["value"]["price"] == "abc"
+    response = retrieve.returns.model_validate_json(outcome.model_dump_json())
+
+    assert response.model_dump(mode="json")["hits"][0]["value"] == {
+        "price": "abc",
+        "fuel": "gas",
+        "extra": True,
+    }
 
 
 def test_operations_validate_requests_before_running_or_planning():

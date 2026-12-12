@@ -334,7 +334,16 @@ def case_model(
         >>> schema["fuel"]["anyOf"][0], schema["price"]["anyOf"][0]["examples"]
         ({'enum': ['diesel', 'petrol'], 'type': 'string'}, [1.0, 2.0])
     """
-    measure = config.measure
+    return model_from_measure(config.measure, stored=stored, cases=cases)
+
+
+def model_from_measure(
+    measure: PairFunc[Any, Any],
+    *,
+    stored: bool = False,
+    cases: Casebase[Any, Any] | None = None,
+) -> type[BaseModel]:
+    """Build the query or stored case model from its similarity measure."""
     name = "StoredCase" if stored else "Case"
 
     if isinstance(measure, AttributeValue):

@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, NamedTuple, cast, override
 
 from pydantic import TypeAdapter
@@ -74,22 +75,28 @@ class Outcome[K, V](Model):
     changes: Changes[K, V] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, frozen=True, eq=False)
 class Plan[K, V]:
     """The changes of a run that was planned without writing them, which `System.apply` applies exactly as planned.
 
-    It is no frozen value, since applying it claims it for good.
+    An application attempt claims it permanently, since even a cancelled write may complete.
 
     Args:
-        outcome: The hits and the planned changes with their reasons, which a person reviews.
+        changes: The planned changes with their reasons, which a person reviews.
         snapshot: The stored cases that the changes were planned on, which `System.apply` expects to be unchanged,
             None if they were planned on none.
-        applied: Whether `System.apply` applied it.
+        storage: The storage the plan belongs to.
     """
 
-    outcome: Outcome[K, V]
+    changes: Changes[K, V]
     snapshot: Casebase[K, V] | None
-    applied: bool = False
+    storage: Index[K, V] = field(repr=False)
+    _claim: Lock = field(default_factory=Lock, init=False, repr=False)
+
+    @property
+    def applied(self) -> bool:
+        """Whether the plan has been claimed for application."""
+        return self._claim.locked()
 
 
 class _Job[K, V](NamedTuple):
@@ -623,12 +630,12 @@ class System[K, V]:
         stored = await self.storage.get_index() if job.reads else None
         changes = await to_thread(job.plan, {} if stored is None else stored)
 
-        return Plan(Outcome(changes=changes), stored)
+        return Plan(changes, stored, self.storage)
 
     async def _write(self, job: _Job[K, V], dry_run: bool) -> Outcome[K, V]:
         """The changes of a job, applied with `cbrkit.model.replan` or only planned in a dry run, which the limits may enforce."""
         if dry_run or self.limits.dry_run:
-            return (await self._plan(job)).outcome
+            return Outcome(changes=(await self._plan(job)).changes)
 
         if job.reads:
             return Outcome(changes=await replan(job.plan, self._storage()))
@@ -763,7 +770,7 @@ class System[K, V]:
             cbrkit.errors.Refused: See `retain`.
         """
         if self.retainer is None:
-            return Plan(Outcome(changes=Changes()), None)
+            return Plan(Changes(), None, self.storage)
 
         return await self._plan(
             self._retain(self.retainer, [Batch(dict(enumerate(solutions)), query)])
@@ -846,7 +853,7 @@ class System[K, V]:
             uses: How often every case was used, which decides between cases of equal competence.
         """
         if self.maintainer is None:
-            return Plan(Outcome(changes=Changes()), None)
+            return Plan(Changes(), None, self.storage)
 
         return await self._plan(self._maintain(self.maintainer, uses))
 
@@ -952,7 +959,7 @@ class System[K, V]:
             The outcome with the applied changes, which carry the keys of the added cases.
 
         Raises:
-            ValueError: If the plan is applied already.
+            ValueError: If the plan belongs to another storage or was already attempted.
             cbrkit.errors.Refused: If the limits enforce a dry run.
             cbrkit.errors.Conflict: If the case base changed since the changes were planned, then nothing is written.
 
@@ -977,22 +984,15 @@ class System[K, V]:
             >>> [(change.op, change.key) for change in asyncio.run(system.apply(plan)).changes.items]
             [('add', 2)]
         """
-        if plan.applied:
-            raise ValueError("The plan is applied already")
+        if plan.storage is not self.storage:
+            raise ValueError("The plan belongs to another storage")
 
         if self.limits.dry_run:
             raise Refused("The limits enforce a dry run")
 
-        if plan.outcome.changes is None:
-            raise ValueError("The plan has no changes")
+        storage = self._storage()
 
-        plan.applied = True
+        if not plan._claim.acquire(blocking=False):
+            raise ValueError("The plan is applied already")
 
-        try:
-            changes = await apply(self._storage(), plan.outcome.changes, plan.snapshot)
-        except BaseException:
-            plan.applied = False
-
-            raise
-
-        return Outcome(hits=plan.outcome.hits, changes=changes)
+        return Outcome(changes=await apply(storage, plan.changes, plan.snapshot))
