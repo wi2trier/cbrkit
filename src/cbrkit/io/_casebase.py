@@ -599,7 +599,7 @@ def load(
 
 
 def _plain(case: Any) -> Any:
-    return to_dict(case) if isinstance(case, Graph) else case
+    return to_dict(case, mode="json") if isinstance(case, Graph) else case
 
 
 def file_contents(

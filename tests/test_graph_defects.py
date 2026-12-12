@@ -14,10 +14,11 @@ from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 import cbrkit
 from cbrkit.helpers import BatchFunc
-from cbrkit.model.graph import Graph, from_dict
+from cbrkit.model.graph import Graph, from_dict, from_json, to_dict
 from cbrkit.sim.graphs import EmptyMapping, FromMeasure, SemanticEdge, astar
 from cbrkit.sim.graphs.lap import GraphPart, build_part_cost_matrix
 
@@ -41,7 +42,7 @@ def equality(x: Any, y: Any) -> float:
     return 1.0 if x == y else 0.0
 
 
-def batch_measures(*, partial_mapping: bool = False, **kwargs: Any) -> dict[str, Any]:
+def measures(*, partial_mapping: bool = False, **kwargs: Any) -> dict[str, Any]:
     return {
         "astar1": astar.Astar(
             heuristic=astar.Unmapped(),
@@ -70,10 +71,6 @@ def batch_measures(*, partial_mapping: bool = False, **kwargs: Any) -> dict[str,
         "vf2_networkx": cbrkit.sim.graphs.VF2Networkx(**kwargs),
         "vf2_rustworkx": cbrkit.sim.graphs.VF2Rustworkx(**kwargs),
     }
-
-
-def measures(**kwargs: Any) -> dict[str, Any]:
-    return dict(batch_measures(**kwargs))
 
 
 MEASURES = measures(node_measure=equality)
@@ -329,34 +326,41 @@ def test_node_pairs_are_scored_once(name: str) -> None:
     assert len(calls) == len(set(calls)) == len(x.nodes) * len(y.nodes)
 
 
-def test_dead_end_branch_keeps_its_mapping() -> None:
-    """G8: an expansion without successors used to fall back to the initial state."""
-
-    class give_up_after_one:
-        """Selects one element and then declines to select any further one."""
-
-        def __call__(
-            self,
-            x: AnyGraph,
-            y: AnyGraph,
-            s: Any,
-            sims: Any,
-            costs: Any,
-        ) -> Any:
-            if len(s.open_y_nodes) + len(s.open_y_edges) < len(y.nodes) + len(y.edges):
-                return None
-
-            return astar.InOrder()(x, y, s, sims, costs)
-
-    x = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
-    y = graph({"m0": "A", "m1": "B"}, {"f0": ("m0", "m1", None)})
-    sim = astar.Astar(
+@pytest.mark.parametrize("partial", [False, True], ids=["dead_end", "pruned_branch"])
+def test_astar_keeps_partial_matches_without_certifying_them(partial: bool) -> None:
+    g = graph({"a": 1, "b": 2}, {})
+    search = astar.Astar(
         node_measure=equality,
-        selection=give_up_after_one(),
+        partial_mapping=partial,
         init=EmptyMapping(),
-    )(x, y)
+        selection=lambda x, y, state, sims, costs: (
+            None
+            if state.node_mapping and (not partial or state.node_mapping.get("a") == "a")
+            else astar.InOrder()(x, y, state, sims, costs)
+        ),
+    )
+    sim = search(g, g)
 
-    assert sim.mapping
+    assert sim.mapping == ({"b": "b"} if partial else {"a": "a"})
+    assert sim.value == 0.5
+    assert not sim.exact
+
+
+def test_graph_keys_round_trip_in_python_and_json() -> None:
+    g = from_dict(
+        {
+            "nodes": {1: "a", 2: "b"},
+            "edges": {3: {"source": 1, "target": 2}},
+        }
+    )
+    adapter = TypeAdapter(Graph)
+
+    assert from_dict(to_dict(g)) == g
+    assert from_json(adapter.dump_json(g)).edges["3"].source.key == "1"
+    assert adapter.dump_python(g, mode="json") == to_dict(g, mode="json")
+
+    with pytest.raises(PydanticSerializationError, match="collide"):
+        adapter.dump_json(from_dict({"nodes": {1: "a", "1": "b"}}))
 
 
 def test_search_starts_from_a_measure() -> None:
@@ -364,12 +368,20 @@ def test_search_starts_from_a_measure() -> None:
     x = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
     y = graph({"m0": "A", "m1": "B"}, {"f0": ("m0", "m1", None)})
     init = FromMeasure(measure=cbrkit.sim.graphs.LAP(node_measure=equality))
-    func = astar.Astar(node_measure=equality, init=init)
+    func = astar.Astar(node_measure=equality, init=init, partial_mapping=True)
 
     sims = func.batch_pair_similarities([(x, y)])[0]
 
     assert func.init_search_state(x, y, sims).node_mapping == {"m0": "n0", "m1": "n1"}
     assert func(x, y).value == 1.0
+    assert not func(x, y).exact
+
+
+def test_astar_does_not_certify_negative_unique_matches() -> None:
+    g = graph({"a": 1}, {})
+    search = astar.Astar(node_measure=lambda x, y: -1.0, partial_mapping=True)
+
+    assert not search(g, g).exact
 
 
 def test_pathlength_weight_favors_long_paths() -> None:
@@ -547,7 +559,7 @@ def test_measures_batch_node_similarities(name: str) -> None:
     node_measure = NodeMeasure()
 
     g = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
-    func = batch_measures(node_measure=node_measure)[name]
+    func = measures(node_measure=node_measure)[name]
 
     assert [sim.value for sim in func.batch([(g, g), (g, g)])] == [1.0, 1.0]
     assert calls == [8]

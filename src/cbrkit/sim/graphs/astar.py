@@ -25,7 +25,7 @@ from ._astar_selections import (
     SelectionFunc,
 )
 from ._base import PairSimilarities
-from ._search import SearchGraphSimFunc, SearchState
+from ._search import EmptyMapping, SearchGraphSimFunc, SearchState, UniqueMatches
 
 __all__ = [
     "ASTAR_HEURISTICS",
@@ -67,7 +67,8 @@ class Astar[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
     Enable `partial_mapping` to also consider leaving it unmapped.
     Together with an admissible `heuristic`, this makes the result optimal unless
     `beam_width` or `pathlength_weight` is used to trade exactness for speed.
-    The result is flagged as `exact` only in this case.
+    The guarantee requires node and edge scores between zero and one and an
+    initialization with `EmptyMapping` or `UniqueMatches`.
 
     Args:
         heuristic: A heuristic function to compute the future similarity.
@@ -175,6 +176,7 @@ class Astar[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
         )
         heapq.heappush(open_set, PriorityState(0, best_state))
         goal_reached = False
+        pruned = False
         expansions = 0
 
         while open_set:
@@ -211,6 +213,7 @@ class Astar[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
             if not next_states:
                 # A custom selection function declined to select an element, so this
                 # branch dies here and its state is the only result it can offer.
+                pruned = True
                 current_value = self.similarity_value(
                     case,
                     query,
@@ -239,7 +242,14 @@ class Astar[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
             best_state.node_mapping,
             sims,
             edge_mapping=best_state.edge_mapping,
-            exact=goal_reached and self.exact_search,
+            exact=goal_reached
+            and not pruned
+            and self.exact_search
+            and all(
+                0 <= score <= 1
+                for pairs in (sims.nodes, sims.edges)
+                for score in pairs.values()
+            ),
         )
 
     @property
@@ -247,6 +257,7 @@ class Astar[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
         """Whether a completed search is optimal, given an admissible heuristic."""
         return (
             self.partial_mapping
+            and isinstance(self.init, EmptyMapping | UniqueMatches)
             and self.beam_width is None
             and self.pathlength_weight == 0
         )

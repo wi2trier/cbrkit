@@ -133,20 +133,25 @@ def _dump[K: Hashable, N, E, G](
     node_converter: ConversionFunc[N, Any] = identity,
     edge_converter: ConversionFunc[E, Any] = identity,
     graph_converter: ConversionFunc[G, Any] = identity,
-) -> SerializedGraph[K, Any, Any, Any]:
-    """The serialized form of a graph, with its values converted."""
-    return SerializedGraph(
-        nodes={key: node_converter(node.value) for key, node in g.nodes.items()},
-        edges={
-            key: SerializedEdge(
-                source=edge.source.key,
-                target=edge.target.key,
-                value=edge_converter(edge.value),
-            )
-            for key, edge in g.edges.items()
-        },
-        value=graph_converter(g.value),
-    )
+    key_converter: ConversionFunc[K, Hashable] = str,
+) -> SerializedGraph[Hashable, Any, Any, Any]:
+    """Convert keys and endpoints together, since JSON object keys are strings."""
+    nodes = {
+        key_converter(key): node_converter(node.value) for key, node in g.nodes.items()
+    }
+    edges = {
+        key_converter(key): SerializedEdge(
+            source=key_converter(edge.source.key),
+            target=key_converter(edge.target.key),
+            value=edge_converter(edge.value),
+        )
+        for key, edge in g.edges.items()
+    }
+
+    if len(nodes) != len(g.nodes) or len(edges) != len(g.edges):
+        raise ValueError("Graph keys collide when converted to strings")
+
+    return SerializedGraph(nodes=nodes, edges=edges, value=graph_converter(g.value))
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -280,16 +285,21 @@ def to_dict[N, E, G](
     node_converter: ConversionFunc[N, Any] = identity,
     edge_converter: ConversionFunc[E, Any] = identity,
     graph_converter: ConversionFunc[G, Any] = identity,
+    mode: Literal["python", "json"] = "python",
 ) -> dict[str, Any]:
-    """Convert a graph to a plain dictionary representation of JSON types, with the converters of its values.
+    """Convert a graph to a dictionary, preserving keys in Python and stringifying keys and endpoints in JSON.
 
     Examples:
         >>> to_dict(from_dict({"nodes": {"a": 1}}), node_converter=str)
         {'version': 1, 'nodes': {'a': '1'}, 'edges': {}, 'value': None}
     """
-    return _dump(g, node_converter, edge_converter, graph_converter).model_dump(
-        mode="json"
-    )
+    return _dump(
+        g,
+        node_converter,
+        edge_converter,
+        graph_converter,
+        str if mode == "json" else identity,
+    ).model_dump(mode=mode)
 
 
 def from_dict[N, E, G](
