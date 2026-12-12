@@ -72,7 +72,7 @@ Sections of the sidecar besides `source` and `measure`, each optional:
 - `retrieve`: any of `cbrkit.retrieve.RETRIEVERS` by its `kind`, a `retriever` by default,
   with the number of cases of a request and the minimal similarity.
 - `reuse`: an `adaptation` of `cbrkit.adapt` by its kind, such as `attribute_value_adaptation` or the `rewrite`
-  of a language model, scored by a measure of its own.
+  of a language model, with an optional override of the problem measure.
 - `revise`: a required `measure` of the quality of solutions, such as the `critique` of a language model,
   the `min_similarity` of an accepted solution, and an optional `repair` of the failing ones.
 - `retain`: the `cbrkit.retain.Retainer` that stores accepted solutions, leaving out or merging those that `duplicate` a stored case.
@@ -87,8 +87,8 @@ Besides the measure, `infer` fills the sections that need no decision about the 
 retrieve, reuse by a null adaptation that proposes the most similar case as it is, and retain for writable sources,
 while revise and maintain stay off.
 A section that is None turns its phase off, and without `retain` and `maintain` the case base is never written.
-Every section carries and serializes the measure it compares with, which `infer` sets to the measure of the configuration,
-so editing the sidecar by hand changes one phase at a time, and `Config.with_measure` replaces all of them in Python.
+The problem measure is stored once at the root of the sidecar.
+A phase inherits it unless it supplies its own `measure`, which stays fixed when `Config.with_measure` changes the default.
 
 Example:
     >>> import cbrkit

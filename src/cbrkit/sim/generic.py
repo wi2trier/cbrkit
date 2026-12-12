@@ -1,9 +1,10 @@
 import operator
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, override
+from typing import Annotated, Any, override
 
 import numpy as np
+from pydantic import WithJsonSchema
 
 from .._util import fold
 from ..schema import Derived, Unit, derive, serializable
@@ -18,6 +19,9 @@ __all__ = [
 ]
 
 type Lookup = dict[tuple[Hashable, Hashable], float]
+type TableKey = Annotated[
+    Hashable, WithJsonSchema({"type": ["string", "number", "boolean", "null"]})
+]
 
 MAX_OBSERVED = 50
 """Most distinct texts of an attribute compared for equality that `Equality.observe` lists."""
@@ -42,7 +46,7 @@ class Table(ColumnSimFunc[Hashable]):
         0.5
     """
 
-    entries: Sequence[tuple[Hashable, Hashable, Unit]]
+    entries: Sequence[tuple[TableKey, TableKey, Unit]]
     default: Unit | None = None
     symmetric: bool = True
     case_sensitive: bool = True

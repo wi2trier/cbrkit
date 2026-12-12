@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
+from pydantic import JsonValue
+
 from ..adapt.generic import Null
 from ..helpers import format_number
 from ..io import Source
@@ -404,7 +406,7 @@ def infer(
     return inferred if saved is None else _merge(saved, inferred)
 
 
-def _add(old: Any, new: Any) -> Any:
+def _add(old: JsonValue, new: JsonValue) -> JsonValue:
     """Adds what the new serialized measure has and the old one lacks, keeping the old values."""
     if (
         isinstance(old, dict)
@@ -419,7 +421,7 @@ def _add(old: Any, new: Any) -> Any:
     return old
 
 
-def _embedders(tree: Any) -> set[str]:
+def _embedders(tree: JsonValue) -> set[str]:
     """The names of the embedders that a serialized measure refers to."""
     match tree:
         case {"kind": "embedding", "embedder": str() as name}:
@@ -440,38 +442,33 @@ def _merge(existing: Config, inferred: Config) -> Config:
     Raises:
         ValueError: If the inferred embedder is used by none of the merged decisions.
     """
-    old, new = existing.model_dump(mode="json"), inferred.model_dump(mode="json")
-    measure = _add(old["measure"], new["measure"])
+    old = existing.model_dump(mode="json", include={"measure"})["measure"]
+    new = inferred.model_dump(mode="json", include={"measure"})["measure"]
+    measure = _add(old, new)
 
-    if unused := _embedders(new["measure"]) - _embedders(measure):
+    if unused := _embedders(new) - _embedders(measure):
         raise ValueError(
             f"The saved decisions are kept, so the embedder {sorted(unused)} has no effect, "
             "edit them or delete the sidecar"
         )
 
     decisions = {
-        pointer: {**value, "absent": pointer not in new["provenance"]}
-        for pointer, value in old["provenance"].items()
+        pointer: value.model_copy(update={"absent": pointer not in inferred.provenance})
+        for pointer, value in existing.provenance.items()
     } | {
         pointer: value
-        for pointer, value in new["provenance"].items()
-        if pointer not in old["provenance"] and get(measure, pointer) is not None
+        for pointer, value in inferred.provenance.items()
+        if pointer not in existing.provenance and get(measure, pointer) is not None
     }
 
+    updates = {
+        "source": inferred.source,
+        "fingerprint": inferred.fingerprint,
+        "provenance": decisions,
+    }
     merged = type(existing).model_validate(
-        old
-        | {
-            "source": new["source"],
-            "fingerprint": new["fingerprint"],
-            "measure": measure,
-            "provenance": decisions,
-        }
+        {**dict(existing), **updates, "measure": measure}, by_name=True
     )
 
-    return existing.with_measure(merged.measure).model_copy(
-        update={
-            "source": merged.source,
-            "fingerprint": merged.fingerprint,
-            "provenance": merged.provenance,
-        }
-    )
+    # Keep the live phases, including Python-only settings such as partitions.
+    return existing.with_measure(merged.measure).model_copy(update=updates)

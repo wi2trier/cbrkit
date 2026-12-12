@@ -400,6 +400,15 @@ def test_schema_is_derived_from_the_measures():
     )
     assert linear["properties"]["kind"]["const"] == "linear"
 
+    for mode in ("validation", "serialization"):
+        properties = spec.Config.model_json_schema(mode=mode)["properties"]
+        retriever = next(
+            option for option in properties["retrieve"]["oneOf"] if "properties" in option
+        )
+        assert "measure" not in retriever["required"]
+        assert "measure" not in properties["reuse"]["anyOf"][0]["required"]
+        assert "measure" not in properties["maintain"]["anyOf"][0]["required"]
+
 
 def test_custom_measures_need_no_second_definition():
     @serializable
@@ -533,20 +542,45 @@ def _retriever(config: spec.Config) -> cbrkit.retrieve.Retriever[Any, Any]:
     return config.retrieve
 
 
-def test_sections_carry_their_own_measure():
+def test_custom_retrievers_keep_their_measure_when_serialized() -> None:
+    @serializable
+    @dataclass(slots=True, frozen=True, kw_only=True)
+    class CustomRetriever(cbrkit.retrieve.Retriever[str, float]):
+        pass
+
+    model = extend(spec.Config, Family("retrieval", (CustomRetriever,)))
+    measure = cbrkit.sim.generic.Equality()
+    config = model(
+        source=cbrkit.io.Source(format="json"),
+        fingerprint="",
+        measure=measure,
+        retrieve=CustomRetriever(measure=measure),
+    )
+
+    assert model.model_validate_json(spec.dumps(config)) == config
+    assert spec.bind(config) == config
+
+
+def test_sections_inherit_the_problem_measure_unless_overridden() -> None:
     config = spec.infer({0: {"price": 1.0}}, cbrkit.io.Source(format="csv"))
     dumped = config.model_dump(mode="json")
 
-    assert dumped["retrieve"]["measure"] == dumped["measure"]
-    assert dumped["reuse"]["measure"] == dumped["measure"]
-    assert _retriever(config).measure == config.measure
+    assert all("measure" not in dumped[name] for name in ("retrieve", "reuse", "retain"))
+    dumped["maintain"] = {"duplicate": 0.9}
+    dumped["retain"] = {"duplicate": 0.9, "measure": dumped["measure"]}
+    config = spec.Config.model_validate(dumped)
+
+    assert _retriever(config).measure is config.measure
+    assert config.retain is not None and config.retain.measure == config.measure
 
     other = cbrkit.sim.generic.Equality()
     replaced = config.with_measure(other)
 
     assert replaced.reuse is not None
     assert _retriever(replaced).measure == other
-    assert replaced.reuse.measure == other
+    assert replaced.reuse.measure is other
+    assert replaced.maintain is not None and replaced.maintain.measure is other
+    assert replaced.retain is not None and replaced.retain.measure == config.measure
     assert spec.Config.model_validate(replaced.model_dump()) == replaced
 
     own = config.model_copy(
@@ -560,12 +594,25 @@ def test_sections_carry_their_own_measure():
     ).retrieve == cbrkit.retrieve.BM25(limit=2)
 
 
-def test_bind_refuses_python_only_values_it_would_drop():
+def test_bind_refuses_python_only_values_it_would_drop() -> None:
     config = spec.infer({0: {"a": 1.0}}, cbrkit.io.Source(format="jsonl"))
     retainer = cbrkit.retain.Retainer(measure=config.measure, partition=str)
+    saved = config.model_copy(update={"retain": retainer})
+    merged = spec.infer({0: {"a": 1.0, "b": 2.0}}, saved=saved)
+
+    assert merged.retain is not None and merged.retain.partition is str
+    assert merged.retain.measure is merged.measure
 
     with pytest.raises(ValueError, match="Retainer.partition"):
-        spec.bind(config.model_copy(update={"retain": retainer}))
+        spec.bind(merged)
+
+
+def test_table_keeps_python_hashable_keys() -> None:
+    table = TypeAdapter(cbrkit.sim.generic.Table).validate_python(
+        {"entries": [(b"foo", (1, 2), 0.7)], "default": 0.0}
+    )
+
+    assert table(b"foo", (1, 2)) == 0.7
 
 
 def test_stored_cases_refuse_unmeasured_nested_fields():

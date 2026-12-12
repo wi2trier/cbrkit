@@ -14,10 +14,17 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetJsonSchemaHandler,
     RootModel,
+    SerializerFunctionWrapHandler,
     ValidationError,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
     model_validator,
 )
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 from .._phase import Ranking
 from .._shared.canonical import canonical_json
@@ -30,7 +37,7 @@ from ..retain import Retainer
 from ..retrieve import RETRIEVERS, Retriever
 from ..reuse import Reuser
 from ..revise import Reviser
-from ..schema import Model
+from ..schema import Model, kind_of
 from ..sim import Measure
 from ..sim.embed import Embedder, EmbeddingCache, SQLiteStore
 from ..sim.llm import LanguageModel
@@ -102,12 +109,15 @@ class Providers(Model):
     cache: bool = False
 
 
+_PROBLEM_PHASES = ("retrieve", "reuse", "retain", "maintain")
+_PROBLEM_PHASE_TYPES = (Retriever, Reuser, Retainer, Maintainer)
+
+
 class Config(Model):
     """Root of a sidecar file with every decision needed for the CBR cycle of a case base.
 
-    The phases are the classes of the cycle, each with a measure of its own,
-    which `cbrkit.spec.infer` sets to `measure` and `with_measure` replaces together with it,
-    while revise compares solutions by a quality that is no similarity of problems.
+    Retrieve, reuse, retain and maintain inherit the problem measure unless the section supplies its own.
+    Revise always supplies its own measure of solution quality.
     A `cbrkit.system.System` runs the phases.
     Its JSON Schema is `Config.model_json_schema()`,
     and `cbrkit.schema.extend(Config, ...)` gives the model of sidecars with custom kinds.
@@ -140,7 +150,7 @@ class Config(Model):
     )
     source: Source
     fingerprint: str
-    measure: Measure[Any, Any]
+    measure: Measure[Any, Float]
     provenance: Mapping[str, Provenance] = Field(default_factory=dict)
     retrieve: Annotated[CbrFunc[Any, Any, Any], RETRIEVERS] = Field(
         default_factory=lambda data: Retriever(measure=data["measure"], limit=10)
@@ -168,39 +178,90 @@ class Config(Model):
 
         return self
 
-    def with_measure(self, measure: Measure[Any, Any]) -> Self:
-        """The configuration with another measure, which the sections that used the old one take over.
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        """Only in a sidecar can a phase omit the problem measure."""
+        result = handler(schema)
+        fields = handler.resolve_ref_schema(result)["properties"]
 
-        Args:
-            measure: The new measure of the cases.
+        # Restrict inheritance to these sections, leaving nested retrievers unchanged.
+        for name in ("retrieve", "reuse", "maintain"):
+            union = "oneOf" if name == "retrieve" else "anyOf"
+            section = handler.resolve_ref_schema(fields[name])
+            choices = list(section[union])
 
-        Examples:
-            >>> from cbrkit.sim.generic import Equality
-            >>> from cbrkit.spec import infer
-            >>> config = infer({0: {"price": 10.0}}, Source(format="json")).with_measure(Equality())
-            >>> config.retrieve.measure == config.measure
-            True
+            for index, choice in enumerate(choices):
+                phase = handler.resolve_ref_schema(choice)
+                required = phase.get("required", ())
+
+                if "measure" not in required:
+                    continue
+
+                if name == "retrieve" and (
+                    phase["properties"]["kind"]["const"] != kind_of(Retriever)
+                ):
+                    continue
+
+                keys = [key for key in required if key != "measure"]
+
+                if name == "retrieve":
+                    keys.append("kind")
+
+                choices[index] = {**phase, "required": keys}
+
+            fields[name] = {**fields[name], union: choices}
+            fields[name].pop("$ref", None)
+
+        return result
+
+    @field_validator(*_PROBLEM_PHASES, mode="before")
+    @classmethod
+    def _inherit(cls, section: Any, info: ValidationInfo) -> Any:
+        if (
+            isinstance(section, Mapping)
+            and "measure" not in section
+            and "measure" in info.data
+            and (
+                info.field_name != "retrieve" or section.get("kind") == kind_of(Retriever)
+            )
+        ):
+            return {**section, "measure": info.data["measure"]}
+
+        return section
+
+    @field_serializer(*_PROBLEM_PHASES, mode="wrap")
+    def _overrides(self, section: Any, serialize: SerializerFunctionWrapHandler):
+        # A return annotation would replace each phase's serialization schema.
+        data: dict[str, Any] | None = serialize(section)
+
+        if (
+            data is not None
+            and isinstance(section, _PROBLEM_PHASE_TYPES)
+            and (
+                not isinstance(section, Retriever) or data.get("kind") == kind_of(Retriever)
+            )
+            and section.measure is self.measure
+        ):
+            data.pop("measure", None)
+
+        return data
+
+    def with_measure(self, measure: Measure[Any, Float]) -> Self:
+        """Replace the shared measure and keep overrides, even those equal to it.
+
+        In Python a phase inherits by sharing the same measure instance.
+        In a sidecar it inherits by omitting the measure.
         """
-        return self.model_copy(
-            update={
-                "measure": measure,
-                "retrieve": _remeasured(self.retrieve, self.measure, measure),
-                "reuse": _remeasured(self.reuse, self.measure, measure),
-                "retain": _remeasured(self.retain, self.measure, measure),
-                "maintain": _remeasured(self.maintain, self.measure, measure),
-            }
-        )
+        updates = {
+            name: replace(phase, measure=measure)
+            for name in _PROBLEM_PHASES
+            if isinstance(phase := getattr(self, name), _PROBLEM_PHASE_TYPES)
+            and phase.measure is self.measure
+        }
 
-
-def _remeasured[T](section: T, old: Measure[Any, Any], new: Measure[Any, Any]) -> T:
-    """The section of a phase with the new measure if it has the old one."""
-    if (
-        isinstance(section, Retriever | Reuser | Retainer | Maintainer)
-        and section.measure == old
-    ):
-        return replace(section, measure=new)
-
-    return section
+        return self.model_copy(update={"measure": measure, **updates})
 
 
 def dumps(config: Config) -> str:

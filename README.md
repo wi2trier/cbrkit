@@ -179,7 +179,9 @@ It is one of the companions beside a case base, together with the embedding cach
 `cbrkit.io.is_casebase` tells which files and folders may be case bases.
 Hosts that let users edit the sidecar offer the measures of `spec.leaves()` and record the changed decisions with `spec.mark_user`, so a later refinement by a language model keeps them.
 Given the saved sidecar, `spec.infer` returns it as it is or adds inferred decisions for new elements, and `spec.refine` refines it by a language model.
-The phases of the cycle are the sections of the sidecar, such as a `cbrkit.retain.Retainer` under `retain`, so the sidecar and the code configure them with the same fields, and every section carries its own measure.
+Each section of the sidecar configures a phase of the cycle with the same fields as its Python class.
+Retrieval, reuse, retain, and maintenance inherit the problem measure unless the section supplies its own.
+Revision always declares its own measure of solution quality.
 Custom measures serialize like built-in ones once they are `cbrkit.schema.serializable` and the sidecar is read with `cbrkit.schema.extend(spec.Config, Family("measure", (MyMeasure,)))`.
 
 Applications that serve case bases of their users load files in memory with `cbrkit.system.load` and build a `cbrkit.system.System` from the result with `System.from_loaded`, which bound the size and cost with `cbrkit.spec.Limits`, inject their own embedders and language models, and keep loaded case bases and their embeddings in a `cbrkit.system.CaseBaseCache`.
