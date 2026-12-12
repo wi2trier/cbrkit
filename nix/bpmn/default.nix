@@ -55,9 +55,7 @@ let
 
       mkdir $out
 
-      for file in bpmn/*.py; do
-        { printf '%s\n' ${lib.escapeShellArg header}; cat "$file"; } > "$out/$(basename "$file")"
-      done
+      { printf '%s\n' ${lib.escapeShellArg header}; cat bpmn/model.py; } > $out/model.py
 
       runHook postInstall
     '';

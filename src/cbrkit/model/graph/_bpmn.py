@@ -2,7 +2,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 from xml.etree import ElementTree
 
-from pydantic_core import SchemaSerializer, core_schema
 from xsdata.formats.converter import converter
 from xsdata.formats.dataclass.context import XmlContext
 from xsdata.formats.dataclass.parsers import XmlParser
@@ -14,9 +13,16 @@ from xsdata.models.enums import Namespace
 from xsdata.utils.namespaces import local_name
 
 from ...helpers import frozendict
-from ._bpmn_schema import model as bpmn
-from ._bpmn_types import BPMN_NODES, bpmn_class
-from ._graph import Edge, Graph, Node
+from ._bpmn_types import (
+    BPMN_NODES,
+    BpmnEdge,
+    BpmnGraph,
+    BpmnNode,
+    BpmnValue,
+    bpmn,
+    bpmn_class,
+)
+from ._graph import Edge, Graph, Node, dump_value
 
 __all__ = [
     "BPMN_NODES",
@@ -27,17 +33,13 @@ __all__ = [
     "bpmn",
     "bpmn_class",
     "bpmn_document",
-    "bpmn_event_class",
-    "bpmn_problems",
+    "bpmn_event_classes",
+    "bpmn_events",
+    "bpmn_text",
     "from_bpmn",
     "parse_bpmn",
     "render_bpmn",
 ]
-
-type BpmnValue = frozendict[str, str | None]
-type BpmnNode = Node[str, BpmnValue]
-type BpmnEdge = Edge[str, BpmnValue, BpmnValue]
-type BpmnGraph = Graph[str, BpmnValue, BpmnValue, bpmn.Definitions]
 
 BPMN_NAMESPACE = "http://www.omg.org/spec/BPMN/20100524/MODEL"
 _CONTEXT = XmlContext()
@@ -71,9 +73,11 @@ _REFERENCES = frozenset({"id", "sourceRef", "targetRef"})
 """Attributes that the graph structure records instead of the values."""
 _EVENT_DEFINITION = "EventDefinition"
 """The suffix of the elements of event definitions, which the `event` of a record leaves out."""
+_LOOP = "LoopCharacteristics"
+"""The suffix of the elements of loop characteristics, which the `loop` of a record leaves out."""
 
 type _Element = bpmn.TBaseElement | bpmn.TDefinitions
-type _Record = dict[str, str | None]
+type _Record = dict[str, str | tuple[str, ...] | None]
 
 
 class _NoDoctypeBuilder(ElementTree.TreeBuilder):
@@ -88,18 +92,46 @@ def _type(element: _Element) -> str:
     return local_name(_CONTEXT.build(type(element)).qname)
 
 
-def bpmn_event_class(value: Mapping[str, str | None]) -> type[bpmn.TBaseElement] | None:
-    """The generated class of the event definition a node value records, None for a plain event."""
+def _id(element: bpmn.TBaseElement) -> str:
+    """The id of an element that becomes a node or edge of the graph."""
+    if element.id is None:
+        raise ValueError(f"Element of type {_type(element)} has no id")
+
+    return element.id
+
+
+def bpmn_text(value: BpmnValue, key: str, /) -> str | None:
+    """The text of an attribute of a node or edge value, None if it is missing or structured, such as `event`."""
+    item = value.get(key)
+
+    return item if isinstance(item, str) else None
+
+
+def bpmn_events(value: BpmnValue, /) -> tuple[str, ...]:
+    """The kinds of the event definitions of a node value in document order, empty for a plain event."""
     event = value.get("event")
 
-    return None if event is None else bpmn_class(event + _EVENT_DEFINITION)
+    return () if event is None or isinstance(event, str) else tuple(event)
+
+
+def bpmn_event_classes(value: BpmnValue, /) -> tuple[type[bpmn.TBaseElement], ...]:
+    """The generated classes of the event definitions of a node value in document order, empty for a plain event."""
+    return tuple(bpmn_class(kind + _EVENT_DEFINITION) for kind in bpmn_events(value))
+
+
+def _language(expression: bpmn.TExpression) -> str | None:
+    return (
+        expression.language
+        if isinstance(expression, bpmn.TFormalExpression)
+        else expression.other_attributes.get("language")
+    )
 
 
 def _text(expression: bpmn.TExpression) -> str:
     return "".join(item for item in expression.content if isinstance(item, str)).strip()
 
 
-def _bpmn_record(element: _Element, **extra: str | None) -> _Record:
+def _bpmn_record(element: _Element, **extra: str | tuple[str, ...] | None) -> _Record:
     """Collects the type, name and all attributes of an element that differ from their defaults."""
     attributes: _Record = {}
 
@@ -118,38 +150,69 @@ def _bpmn_record(element: _Element, **extra: str | None) -> _Record:
     return {"type": _type(element), "name": None, **attributes, **extra}
 
 
+def _bpmn_detail(element: bpmn.TBaseElement) -> _Record:
+    """Collects the attributes and expressions of an event definition or of loop characteristics, with the language of an expression as `<name>Language`."""
+    expressions: _Record = {}
+
+    for var in _CONTEXT.build(type(element)).get_element_vars():
+        value = getattr(element, var.name)
+
+        if isinstance(value, bpmn.TExpression):
+            choice = var.find_value_choice(value, True) if var.is_elements else var
+            name = (choice or var).local_name
+            expressions[name] = _text(value)
+
+            if (language := _language(value)) is not None:
+                expressions[f"{name}Language"] = language
+
+    return {
+        key: value
+        for key, value in _bpmn_record(element).items()
+        if key not in ("type", "name")
+    } | expressions
+
+
 def _bpmn_event(element: bpmn.TFlowElement) -> _Record:
-    """Collects the kind, attributes and expressions of the first event definition of an event."""
+    """Collects the kinds of all event definitions of an event as a tuple in document order, with their details.
+
+    The details of one definition are recorded as they are, those of several by their position, such as `1.timeDuration`.
+    """
     if not isinstance(element, bpmn.TCatchEvent | bpmn.TThrowEvent):
         return {}
 
-    for definition in element.event_definition:
-        expressions: _Record = {}
+    definitions = element.event_definition
 
-        for var in _CONTEXT.build(type(definition)).get_element_vars():
-            value = getattr(definition, var.name)
+    if not definitions:
+        return {}
 
-            if isinstance(value, bpmn.TExpression):
-                choice = var.find_value_choice(value, True) if var.is_elements else var
-                expressions[(choice or var).local_name] = _text(value)
+    return {
+        "event": tuple(
+            _type(definition).removesuffix(_EVENT_DEFINITION)
+            for definition in definitions
+        )
+    } | {
+        (f"{index}.{key}" if len(definitions) > 1 else key): value
+        for index, definition in enumerate(definitions)
+        for key, value in _bpmn_detail(definition).items()
+    }
 
-        return {
-            "event": _type(definition).removesuffix(_EVENT_DEFINITION),
-            **{
-                key: value
-                for key, value in _bpmn_record(definition).items()
-                if key not in ("type", "name")
-            },
-            **expressions,
-        }
 
-    return {}
+def _bpmn_loop(element: bpmn.TFlowElement) -> _Record:
+    """Collects the kind of the loop characteristics of an activity, `standard` or `multiInstance`, with their details."""
+    if not isinstance(element, bpmn.TActivity) or element.loop_characteristics is None:
+        return {}
+
+    loop = element.loop_characteristics
+
+    return {"loop": _type(loop).removesuffix(_LOOP)} | _bpmn_detail(loop)
 
 
 def _bpmn_flow_edge(
-    flow: bpmn.TSequenceFlow | bpmn.TMessageFlow, nodes: Mapping[str, BpmnNode]
+    flow: bpmn.TSequenceFlow | bpmn.TMessageFlow,
+    nodes: Mapping[str, BpmnNode],
+    index: int,
 ) -> BpmnEdge:
-    """Connects the nodes of a sequence or message flow, with its condition."""
+    """Connects the nodes of a sequence or message flow, with its condition, under its id or one from its position and ends."""
     source, target = str(flow.source_ref), str(flow.target_ref)
 
     if source not in nodes or target not in nodes:
@@ -165,15 +228,13 @@ def _bpmn_flow_edge(
         if condition is None
         else {
             "condition": _text(condition),
-            "language": condition.language
-            if isinstance(condition, bpmn.TFormalExpression)
-            else condition.other_attributes.get("language"),
+            "language": _language(condition),
         }
     )
 
     return Edge(
         value=frozendict(_bpmn_record(flow, **extra)),
-        key=flow.id or "",
+        key=flow.id or f"{source}-{target}-{index}",
         source=nodes[source],
         target=nodes[target],
     )
@@ -196,13 +257,17 @@ def parse_bpmn(source: str | bytes) -> bpmn.Definitions:
     Document type declarations are rejected, so no entities are ever expanded.
 
     Raises:
-        ValueError: If the document has a document type declaration or does not fit the schemas.
+        ValueError: If the document has a document type declaration, is no BPMN definitions, or does not fit the schemas.
         xml.etree.ElementTree.ParseError: If the document is no XML.
     """
     parser = ElementTree.XMLParser(target=_NoDoctypeBuilder())
     parser.feed(source)
+    root = parser.close()
 
-    return _PARSER.parse(parser.close(), bpmn.Definitions)
+    if root.tag != _CONTEXT.build(bpmn.Definitions).qname:
+        raise ValueError(f"The root element {root.tag!r} is no BPMN definitions")
+
+    return _PARSER.parse(root, bpmn.Definitions)
 
 
 def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
@@ -217,20 +282,29 @@ def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
     and its `language`.
     Extension attributes keep their namespace in Clark notation, such as
     `{http://camunda.org/schema/1.0/bpmn}assignee`, unqualified ones their name.
-    Nodes nested in a subprocess carry its id as `parent`, and events with an event
-    definition carry its kind as `event` (such as `message`, `timer`, or `error`)
-    together with its attributes (`messageRef`, `errorRef`, ...)
-    and expressions (`timeDuration`, `timeDate`, `timeCycle`, `condition`).
+    Nodes nested in a subprocess carry its id as `parent`, and events with event
+    definitions carry their kinds as the tuple `event` (such as `("message",)`, `("timer",)`, or `("error",)`,
+    in document order if there are several)
+    together with their attributes (`messageRef`, `errorRef`, ...)
+    and expressions (`timeDuration`, `timeDate`, `timeCycle`, `condition`),
+    with the language of an expression as `<name>Language`
+    and the keys of several definitions prefixed by their position (`1.timeDuration`).
+    Activities with loop characteristics carry their kind as `loop` (`standard` or `multiInstance`)
+    with their attributes (`isSequential`, `testBefore`, `loopMaximum`, ...)
+    and expressions (`loopCondition`, `loopCardinality`, `completionCondition`),
+    and activities and subprocesses record `isForCompensation`, `triggeredByEvent`,
+    and `calledElement` like all other attributes that differ from their defaults.
     Data input and output associations between data references and activities
     become edges from the data to the activity and from the activity to the data.
-    A pool without a process that is connected by a message flow becomes a node of
-    type `participant`.
+    A pool without a process or that a message flow connects becomes a node of
+    type `participant`, so message flows connect pools with and without processes,
+    and a flow without an id gets the key `<source>-<target>-<position>`.
     Node and edge values are immutable, and the graph value is the document,
     which `bpmn_document` returns for writing as long as the graph is unchanged.
     Pydantic serializes the document as its record, so a graph loaded from JSON has none.
 
     Raises:
-        ValueError: If a flow connects unknown elements.
+        ValueError: If a flow connects unknown elements, or an element that becomes a node has no id or the same id as another.
 
     Examples:
         >>> g = from_bpmn(parse_bpmn('''
@@ -264,27 +338,31 @@ def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
     flows: list[bpmn.TSequenceFlow | bpmn.TMessageFlow] = []
     associations: list[tuple[str, str | None, str, str, str]] = []
 
+    def add(
+        key: str, element: bpmn.TBaseElement, **extra: str | tuple[str, ...] | None
+    ) -> None:
+        if key in nodes:
+            raise ValueError(f"Duplicate element id {key!r}")
+
+        nodes[key] = Node(value=frozendict(_bpmn_record(element, **extra)), key=key)
+
     def collect(
         container: bpmn.TProcess | bpmn.TSubProcess,
         process: str | None,
         parent: str | None,
     ) -> None:
         for element in container.flow_element:
-            if isinstance(element, BPMN_NODES) and element.id is not None:
-                key = element.id
-                nested = {} if parent is None else {"parent": parent}
-                nodes[key] = Node(
-                    value=frozendict(
-                        _bpmn_record(
-                            element,
-                            process=process,
-                            pool=pools.get(process),
-                            lane=lanes.get(key),
-                            **nested,
-                            **_bpmn_event(element),
-                        )
-                    ),
-                    key=key,
+            if isinstance(element, BPMN_NODES):
+                key = _id(element)
+                add(
+                    key,
+                    element,
+                    process=process,
+                    pool=pools.get(process),
+                    lane=lanes.get(key),
+                    **({} if parent is None else {"parent": parent}),
+                    **_bpmn_event(element),
+                    **_bpmn_loop(element),
                 )
 
                 if isinstance(element, bpmn.TActivity | bpmn.TThrowEvent):
@@ -315,19 +393,22 @@ def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
     for process in processes:
         collect(process, process.id, None)
 
-    for participant in participants:
-        if participant.process_ref is None and participant.id is not None:
-            nodes[participant.id] = Node(
-                value=frozendict(_bpmn_record(participant)), key=participant.id
-            )
-
-    flows.extend(
+    messages = [
         flow
         for item in document.choice
         if isinstance(item, bpmn.TCollaboration)
         for flow in item.message_flow
-    )
-    edges = [_bpmn_flow_edge(flow, nodes) for flow in flows]
+    ]
+    connected = {
+        str(ref) for flow in messages for ref in (flow.source_ref, flow.target_ref)
+    }
+
+    for participant in participants:
+        if participant.process_ref is None or participant.id in connected:
+            add(_id(participant), participant)
+
+    flows.extend(messages)
+    edges = [_bpmn_flow_edge(flow, nodes, index) for index, flow in enumerate(flows)]
 
     # Associations with properties or data inputs of an activity have no node to connect.
     for index, (kind, key, activity, start, end) in enumerate(associations):
@@ -344,19 +425,7 @@ def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
     return Graph.build(nodes.values(), edges, document)
 
 
-# pydantic serializes the document as its record, also as a graph value in fields typed `Any`
-setattr(  # noqa: B010
-    bpmn.Definitions,
-    "__pydantic_serializer__",
-    SchemaSerializer(
-        core_schema.is_instance_schema(
-            bpmn.Definitions,
-            serialization=core_schema.plain_serializer_function_ser_schema(
-                _bpmn_record, info_arg=False
-            ),
-        )
-    ),
-)
+dump_value.register(bpmn.Definitions, _bpmn_record)
 
 
 def bpmn_document(graph: BpmnGraph) -> bpmn.Definitions:
@@ -397,7 +466,7 @@ def render_bpmn(document: bpmn.Definitions) -> str:
         ...     </definitions>
         ... '''))
         >>> g.nodes["s"].value["event"], g.nodes["s"].value["timeDuration"], g.nodes["t"].value["parent"]
-        ('timer', 'PT1M', 'sub')
+        (('timer',), 'PT1M', 'sub')
         >>> print(render_bpmn(bpmn_document(g)), end="")
         <?xml version="1.0" encoding="UTF-8"?>
         <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -421,83 +490,3 @@ def render_bpmn(document: bpmn.Definitions) -> str:
     return _SERIALIZER.render(
         document, ns_map={None: BPMN_NAMESPACE, "xsi": Namespace.XSI.uri}
     )
-
-
-def bpmn_problems(
-    graph: BpmnGraph,
-    *,
-    supported: tuple[type[bpmn.TBaseElement], ...] = BPMN_NODES,
-    events: Mapping[
-        type[bpmn.TBaseElement], tuple[type[bpmn.TBaseElement] | None, ...]
-    ] = {},
-) -> list[str]:
-    """Reports the structural problems of a process.
-
-    Args:
-        graph: The process.
-        supported: The generated classes of the elements that are allowed, with their subclasses.
-        events: The allowed event definitions of event classes, `None` for plain events,
-            event classes without an entry may have any.
-
-    Returns:
-        A description of every problem, empty if there is none.
-
-    Examples:
-        >>> graph = from_bpmn(parse_bpmn('''
-        ...     <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">
-        ...       <process id="p"><task id="t"/><complexGateway id="g"/></process>
-        ...     </definitions>
-        ... '''))
-        >>> bpmn_problems(graph, supported=(bpmn.TTask, bpmn.TStartEvent))
-        ['The process has no start event', "Unsupported element complexGateway 'g'"]
-    """
-    problems: list[str] = []
-
-    if not any(
-        issubclass(bpmn_class(node.value["type"]), bpmn.TStartEvent)
-        and node.value.get("parent") is None
-        for node in graph.nodes.values()
-    ):
-        problems.append("The process has no start event")
-
-    for key, node in graph.nodes.items():
-        kind, cls = node.value["type"], bpmn_class(node.value["type"])
-        event = bpmn_event_class(node.value)
-        allowed = next(
-            (allowed for base, allowed in events.items() if issubclass(cls, base)),
-            None,
-        )
-
-        if not issubclass(cls, supported):
-            problems.append(f"Unsupported element {kind} {key!r}")
-        elif allowed is not None and not any(
-            event is definition
-            or (
-                event is not None
-                and definition is not None
-                and issubclass(event, definition)
-            )
-            for definition in allowed
-        ):
-            problems.append(
-                f"Unsupported {node.value.get('event')} event definition of {kind} {key!r}"
-            )
-
-        if (
-            issubclass(cls, bpmn.TBoundaryEvent)
-            and node.value.get("attachedToRef") not in graph.nodes
-        ):
-            problems.append(f"Boundary event {key!r} is attached to no activity")
-
-    problems.extend(
-        f"Event-based gateway {edge.source.key!r} leads to {edge.target.key!r}"
-        for edge in graph.edges.values()
-        if issubclass(bpmn_class(edge.source.value["type"]), bpmn.TEventBasedGateway)
-        and issubclass(bpmn_class(edge.value["type"]), bpmn.TSequenceFlow)
-        and not issubclass(
-            bpmn_class(edge.target.value["type"]),
-            bpmn.TReceiveTask | bpmn.TIntermediateCatchEvent,
-        )
-    )
-
-    return problems

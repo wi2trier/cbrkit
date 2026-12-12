@@ -29,24 +29,21 @@ def test_import_loads_no_extra() -> None:
         "-c",
         "import sys, cbrkit\n"
         "from cbrkit._lazy import EXTRAS\n"
-        "print(sorted(name for name in EXTRAS if name in sys.modules))",
+        "print(sorted(name for name in EXTRAS.mapping if name in sys.modules))",
     )
     pyproject = Path(__file__).parents[1] / "pyproject.toml"
     extras = tomllib.loads(pyproject.read_text())["project"]["optional-dependencies"]
 
     assert loaded == "[]"
-    assert set(EXTRAS.values()) <= extras.keys()
+    assert set(EXTRAS.mapping.values()) <= extras.keys()
 
 
-@pytest.mark.parametrize("eager", ["", "1"])
-def test_exports_resolve(eager: str) -> None:
-    # Eager mode must bind every name in the module namespace, which pdoc reads.
+def test_exports_resolve() -> None:
     unresolved = _python(
         "-c",
-        "import os, pkgutil, cbrkit\n"
+        "import pkgutil, cbrkit\n"
         "from importlib import import_module\n"
         "from cbrkit._lazy import EXTRAS\n"
-        "eager = bool(os.environ['CBRKIT_EAGER_IMPORTS'])\n"
         "unresolved = []\n"
         "for info in pkgutil.walk_packages(cbrkit.__path__, 'cbrkit.'):\n"
         "    if info.name == 'cbrkit.__main__':\n"
@@ -54,14 +51,13 @@ def test_exports_resolve(eager: str) -> None:
         "    try:\n"
         "        module = import_module(info.name)\n"
         "    except ModuleNotFoundError as e:\n"
-        "        if (e.name or '').partition('.')[0] in EXTRAS:\n"
+        "        if (e.name or '').partition('.')[0] in EXTRAS.mapping:\n"
         "            continue\n"
         "        raise\n"
         "    for name in getattr(module, '__all__', []):\n"
-        "        if name not in vars(module) if eager else not hasattr(module, name):\n"
+        "        if not hasattr(module, name):\n"
         "            unresolved.append(f'{info.name}.{name}')\n"
         "print(unresolved)",
-        CBRKIT_EAGER_IMPORTS=eager,
     )
 
     assert unresolved == "[]"

@@ -20,14 +20,13 @@ class SearchingRetriever(cbrkit.typing.CbrFunc[int, str, float]):
 
     cases: Mapping[int, str]
 
-    def __call__(
-        self,
-        batches: Sequence[tuple[cbrkit.typing.Casebase[int, str], str]],
-        /,
-    ) -> Sequence[
-        tuple[cbrkit.typing.Casebase[int, str], cbrkit.typing.SimMap[int, float]]
-    ]:
-        return [(self.cases, dict.fromkeys(self.cases, 1.0)) for _ in batches]
+    async def __call__(
+        self, batches: Sequence[cbrkit.typing.Batch[int, str]], /
+    ) -> Sequence[cbrkit.typing.Selection[int, str]]:
+        return [
+            cbrkit.typing.Selection(self.cases, dict.fromkeys(self.cases, 1.0))
+            for _ in batches
+        ]
 
 
 # --- Session-scoped fixtures ---
@@ -84,7 +83,7 @@ def simple_query() -> dict[str, int]:
 
 
 @pytest.fixture(scope="session")
-def sim_func_simple() -> cbrkit.typing.AnySimFunc[Any, Any]:
+def sim_func_simple() -> cbrkit.typing.PairFunc[Any, Any]:
     """Simple similarity function for price+year attributes."""
     return cbrkit.sim.AttributeValue(
         attributes={

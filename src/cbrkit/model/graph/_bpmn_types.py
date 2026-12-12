@@ -3,9 +3,26 @@
 from collections.abc import Mapping
 from functools import cache
 
+from ...helpers import frozendict
 from ._bpmn_schema import model as bpmn
+from ._graph import Edge, Graph, Node
 
-__all__ = ["BPMN_NODES", "BpmnHierarchy", "bpmn_class", "bpmn_hierarchy"]
+__all__ = [
+    "BPMN_NODES",
+    "BpmnEdge",
+    "BpmnGraph",
+    "BpmnHierarchy",
+    "BpmnNode",
+    "BpmnValue",
+    "bpmn",
+    "bpmn_class",
+    "bpmn_hierarchy",
+]
+
+type BpmnValue = frozendict[str, str | tuple[str, ...] | None]
+type BpmnNode = Node[str, BpmnValue]
+type BpmnEdge = Edge[str, BpmnValue, BpmnValue]
+type BpmnGraph = Graph[str, BpmnValue, BpmnValue, bpmn.Definitions]
 
 BPMN_NODES: tuple[type[bpmn.TBaseElement], ...] = (
     bpmn.TFlowNode,
@@ -13,7 +30,7 @@ BPMN_NODES: tuple[type[bpmn.TBaseElement], ...] = (
     bpmn.TDataStoreReference,
     bpmn.TParticipant,
 )
-"""The elements that become nodes: flow nodes, data references, and pools without a process."""
+"""The elements that become nodes: flow nodes, data references, and pools without a process or connected by a message flow."""
 
 type BpmnHierarchy = tuple[str, tuple[BpmnHierarchy, ...]]
 """The local name of the elements of a generated type and the hierarchies of its subtypes."""
@@ -42,14 +59,11 @@ def bpmn_class(tag: str | None) -> type[bpmn.TBaseElement]:
 
 @cache
 def _element_names() -> Mapping[type[bpmn.TBaseElement], str]:
-    """The local names of the elements of the generated types.
-
-    The generated class of an element derives from its type and has no subclasses.
-    """
+    """The local names of the elements of the generated types, whose classes derive from their type and have a `Meta.namespace`."""
     return {
         base: name
         for name, cls in _classes().items()
-        if not cls.__subclasses__()
+        if hasattr(vars(cls)["Meta"], "namespace")
         for base in cls.__bases__
         if issubclass(base, bpmn.TBaseElement)
     }

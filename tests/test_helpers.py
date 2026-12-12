@@ -1,87 +1,83 @@
-import asyncio
-import pickle
-import time
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from collections.abc import Sequence
+from concurrent.futures import InterpreterPoolExecutor
 from typing import Any
 
 import pytest
 
-import cbrkit
-from cbrkit.helpers import (
-    batched,
-    batchify,
-    bounded_gather,
-    is_batched,
-    lazy,
-    to_thread,
-    unbatchify,
-    wait,
-)
+from cbrkit.aio import run_sync, to_thread
+from cbrkit.helpers import BatchFunc, batchify, get_attribute
+from cbrkit.parallel import Parallel
+from cbrkit.typing import Batch
 
 
-def test_batch_marking_ignores_signatures() -> None:
-    # Counting parameters would take both for batch functions.
+def _pairs(pairs: Sequence[tuple[int, int]]) -> list[int]:
+    return [case for case, _ in pairs]
+
+
+def test_batchify_prefers_batch_over_columns_over_pairs() -> None:
     def single(*values: Any) -> int:
         return sum(values)
 
-    @batched
-    def batch(batches: Any, scale: int = 1) -> list[int]:
-        return [scale * sum(pair) for pair in batches]
+    class Scaled(BatchFunc[int, int]):
+        def batch(self, pairs: Any) -> list[int]:
+            return [2 * sum(pair) for pair in pairs]
 
     assert batchify(single)([(1, 2), (3, 4)]) == [3, 7]
-    assert batchify(batch) is batch
-    assert unbatchify(batch)(1, 2) == 3
-    assert unbatchify(single) is single
+    assert batchify(Scaled())([(1, 2)]) == [6]
+    assert Scaled()(1, 2) == 6
 
 
-def test_lazy_builds_once_and_pickles_the_factory():
-    sim = lazy(
-        lambda: cbrkit.sim.AttributeValue(attributes={"a": lambda case, query: 1.0})
+async def test_thread_chunks_wait_on_the_loop_of_the_caller() -> None:
+    async def embed(value: int) -> tuple[int, threading.Thread]:
+        return value, threading.current_thread()
+
+    def measure(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, threading.Thread]]:
+        return [run_sync(embed(case)) for case, _ in pairs]
+
+    result = await to_thread(
+        Parallel(threads=2, chunksize=1).map, [Batch({1: 1, 2: 2}, 0)], measure
     )
-    assert is_batched(sim)
-    assert sim([({"a": 1}, {"a": 2})])[0].value == 1.0
+    loop = threading.current_thread()
 
-    restored = pickle.loads(pickle.dumps(lazy(cbrkit.sim.generic.Equality)))
-    assert restored("x", "x") == 1.0
+    assert result == [{1: (1, loop), 2: (2, loop)}]
 
 
-def test_lazy_builds_once_across_threads() -> None:
-    builds: list[None] = []
+def test_interpreter_pool_is_no_context_pool() -> None:
+    with InterpreterPoolExecutor(1) as pool:
+        result = Parallel(executor=pool, chunksize=1).map([Batch({1: 1}, 0)], _pairs)
 
-    def factory() -> Any:
-        builds.append(None)
-        time.sleep(0.05)
-
-        return str.upper
-
-    func = lazy(factory)
-
-    with ThreadPoolExecutor(8) as pool:
-        assert list(pool.map(func, "ab" * 4)) == list("AB" * 4)
-
-    assert len(builds) == 1
+    assert result == [{1: 1}]
 
 
-def test_bounded_gather_refuses_a_limit_below_one() -> None:
-    async def double(item: int) -> int:
-        return 2 * item
+def test_get_attribute_only_hides_lookup_errors_of_a_custom_getter() -> None:
+    def broken(obj: Any, name: str) -> Any:
+        raise TypeError(name)
 
-    with pytest.raises(ValueError, match="at least 1"):
-        asyncio.run(bounded_gather([1], double, limit=0))
+    def missing(obj: Any, name: str) -> Any:
+        raise KeyError(name)
+
+    assert get_attribute({}, "a", missing) is None
+
+    with pytest.raises(TypeError):
+        get_attribute({}, "a", broken)
 
 
-def test_to_thread_never_starves_the_default_executor() -> None:
-    async def embed(value: int) -> int:
-        return await asyncio.to_thread(lambda: value)
+def test_parallel_refuses_threads_with_an_executor() -> None:
+    with (
+        InterpreterPoolExecutor(1) as pool,
+        pytest.raises(ValueError, match="not both"),
+    ):
+        Parallel(threads=2, executor=pool)
 
-    def measure(value: int) -> int:
-        return wait(embed(value))
 
-    async def run() -> list[int]:
-        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+def test_get_attribute_reads_items_of_mappings_and_attributes_of_objects() -> None:
+    class Car:
+        price = 3
 
-        return await asyncio.wait_for(
-            asyncio.gather(*(to_thread(measure, value) for value in range(4))), 10
-        )
+        def __getitem__(self, key: str) -> Any:
+            raise TypeError(key)
 
-    assert asyncio.run(run()) == [0, 1, 2, 3]
+    assert get_attribute({"price": 1}, "price") == 1
+    assert get_attribute(Car(), "price") == 3
+    assert get_attribute(Car(), "year") is None

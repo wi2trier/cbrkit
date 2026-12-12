@@ -1,10 +1,20 @@
 from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, ReadOnly, Self, TypedDict
+from functools import singledispatch
+from typing import Annotated, Any, ClassVar, Literal, ReadOnly, Self, TypedDict
 
-from pydantic import BaseModel, Field, GetCoreSchemaHandler, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    PlainSerializer,
+    model_validator,
+)
 from pydantic_core import CoreSchema, SchemaSerializer, core_schema
 
+from ..._shared.models import json_serializer
+from ..._util import identity
 from ...helpers import frozendict
 from ...typing import ConversionFunc
 
@@ -17,17 +27,13 @@ __all__ = [
     "Node",
     "SerializedEdge",
     "SerializedGraph",
+    "dump_value",
     "from_dict",
     "from_json",
     "to_dict",
 ]
 
 type GraphElementType = Literal["node", "edge"]
-
-
-def _unchanged(value: Any, /) -> Any:
-    """Returns a value as it is, a non-generic identity, since type checkers solve a generic default once for all parameters."""
-    return value
 
 
 def _default_none(data: Any, *fields: str) -> Any:
@@ -41,6 +47,8 @@ def _default_none(data: Any, *fields: str) -> Any:
 class SerializedEdge[K: Hashable, E](BaseModel):
     """Serialized representation of a graph edge, whose value defaults to None."""
 
+    model_config = ConfigDict(frozen=True)
+
     source: K
     target: K
     value: E
@@ -49,6 +57,12 @@ class SerializedEdge[K: Hashable, E](BaseModel):
     @classmethod
     def _defaults(cls, data: Any) -> Any:
         return _default_none(data, "value")
+
+
+@singledispatch
+def dump_value(value: object) -> object:
+    """The value of a graph as pydantic serializes it, which a class that pydantic would dump field by field registers its own form for."""
+    return value
 
 
 class SerializedGraph[K: Hashable, N, E, G](BaseModel):
@@ -60,10 +74,12 @@ class SerializedGraph[K: Hashable, N, E, G](BaseModel):
     a graph without one is of version 1, and a later version reads the earlier ones.
     """
 
+    model_config = ConfigDict(frozen=True)
+
     version: Literal[1] = 1
     nodes: Mapping[K, N]
     edges: Mapping[K, SerializedEdge[K, E]] = Field(default_factory=dict)
-    value: G
+    value: Annotated[G, PlainSerializer(dump_value, return_type=Any)]
 
     @model_validator(mode="before")
     @classmethod
@@ -112,6 +128,27 @@ class Edge[K: Hashable, N, E]:
     target: Node[K, N]
 
 
+def _dump[K: Hashable, N, E, G](
+    g: Graph[K, N, E, G],
+    node_converter: ConversionFunc[N, Any] = identity,
+    edge_converter: ConversionFunc[E, Any] = identity,
+    graph_converter: ConversionFunc[G, Any] = identity,
+) -> SerializedGraph[K, Any, Any, Any]:
+    """The serialized form of a graph, with its values converted."""
+    return SerializedGraph(
+        nodes={key: node_converter(node.value) for key, node in g.nodes.items()},
+        edges={
+            key: SerializedEdge(
+                source=edge.source.key,
+                target=edge.target.key,
+                value=edge_converter(edge.value),
+            )
+            for key, edge in g.edges.items()
+        },
+        value=graph_converter(g.value),
+    )
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Graph[K: Hashable, N, E, G]:
     """A directed graph with typed nodes, edges, and a graph-level value.
@@ -125,8 +162,11 @@ class Graph[K: Hashable, N, E, G]:
 
     Args:
         nodes: The nodes by key.
-        edges: The edges by key.
+        edges: The edges by key, whose source and target are nodes of the graph.
         value: The value of the graph itself.
+
+    Raises:
+        ValueError: If the source or the target of an edge is no node of the graph.
 
     Examples:
         >>> from pydantic import TypeAdapter
@@ -141,7 +181,15 @@ class Graph[K: Hashable, N, E, G]:
     nodes: frozendict[K, Node[K, N]]
     edges: frozendict[K, Edge[K, N, E]]
     value: G
-    __pydantic_serializer__: ClassVar[SchemaSerializer]
+    __pydantic_serializer__: ClassVar[SchemaSerializer] = json_serializer(_dump)
+
+    def __post_init__(self) -> None:
+        for key, edge in self.edges.items():
+            for endpoint in (edge.source.key, edge.target.key):
+                if endpoint not in self.nodes:
+                    raise ValueError(
+                        f"Edge {key!r} references unknown node {endpoint!r}"
+                    )
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -167,19 +215,43 @@ class Graph[K: Hashable, N, E, G]:
         edges: Iterable[Edge[K, N, E]],
         value: G,
     ) -> Self:
-        """Construct a graph from iterables of nodes and edges, keyed by their keys."""
+        """Construct a graph from iterables of nodes and edges, keyed by their keys.
+
+        Raises:
+            ValueError: If two nodes or two edges share a key.
+
+        Examples:
+            >>> Graph.build([Node(key="a", value=1), Node(key="a", value=2)], [], None)
+            Traceback (most recent call last):
+            ValueError: Duplicate node key 'a'
+        """
         return cls(
-            nodes=frozendict((node.key, node) for node in nodes),
-            edges=frozendict((edge.key, edge) for edge in edges),
+            nodes=_index("node", nodes),
+            edges=_index("edge", edges),
             value=value,
         )
 
 
+def _index[V: Node[Any, Any] | Edge[Any, Any, Any]](
+    kind: str, elements: Iterable[V]
+) -> frozendict[Any, V]:
+    """The elements by their keys."""
+    index: dict[Any, V] = {}
+
+    for element in elements:
+        if element.key in index:
+            raise ValueError(f"Duplicate {kind} key {element.key!r}")
+
+        index[element.key] = element
+
+    return frozendict(index)
+
+
 def _load[K: Hashable, N, E, G](
     g: SerializedGraph[K, Any, Any, Any],
-    node_converter: ConversionFunc[Any, N] = _unchanged,
-    edge_converter: ConversionFunc[Any, E] = _unchanged,
-    graph_converter: ConversionFunc[Any, G] = _unchanged,
+    node_converter: ConversionFunc[Any, N] = identity,
+    edge_converter: ConversionFunc[Any, E] = identity,
+    graph_converter: ConversionFunc[Any, G] = identity,
 ) -> Graph[K, N, E, G]:
     """The graph of a serialized graph, with its values converted."""
     nodes = frozendict(
@@ -202,60 +274,30 @@ def _load[K: Hashable, N, E, G](
     return Graph(nodes=nodes, edges=edges, value=graph_converter(g.value))
 
 
-def _dump[K: Hashable, N, E, G](
-    g: Graph[K, N, E, G],
-    node_converter: ConversionFunc[N, Any] = _unchanged,
-    edge_converter: ConversionFunc[E, Any] = _unchanged,
-    graph_converter: ConversionFunc[G, Any] = _unchanged,
-) -> SerializedGraph[K, Any, Any, Any]:
-    """The serialized form of a graph, with its values converted."""
-    return SerializedGraph(
-        nodes={key: node_converter(node.value) for key, node in g.nodes.items()},
-        edges={
-            key: SerializedEdge(
-                source=edge.source.key,
-                target=edge.target.key,
-                value=edge_converter(edge.value),
-            )
-            for key, edge in g.edges.items()
-        },
-        value=graph_converter(g.value),
-    )
-
-
-# pydantic serializes values of unknown type, such as cases in fields typed `Any`, with this serializer
-Graph.__pydantic_serializer__ = SchemaSerializer(
-    core_schema.is_instance_schema(
-        Graph,
-        serialization=core_schema.plain_serializer_function_ser_schema(
-            _dump, info_arg=False, when_used="json"
-        ),
-    )
-)
-
-
 def to_dict[N, E, G](
     g: Graph[Any, N, E, G],
     *,
-    node_converter: ConversionFunc[N, Any] = _unchanged,
-    edge_converter: ConversionFunc[E, Any] = _unchanged,
-    graph_converter: ConversionFunc[G, Any] = _unchanged,
+    node_converter: ConversionFunc[N, Any] = identity,
+    edge_converter: ConversionFunc[E, Any] = identity,
+    graph_converter: ConversionFunc[G, Any] = identity,
 ) -> dict[str, Any]:
-    """Convert a graph to a plain dictionary representation, with the converters of its values.
+    """Convert a graph to a plain dictionary representation of JSON types, with the converters of its values.
 
     Examples:
         >>> to_dict(from_dict({"nodes": {"a": 1}}), node_converter=str)
         {'version': 1, 'nodes': {'a': '1'}, 'edges': {}, 'value': None}
     """
-    return _dump(g, node_converter, edge_converter, graph_converter).model_dump()
+    return _dump(g, node_converter, edge_converter, graph_converter).model_dump(
+        mode="json"
+    )
 
 
 def from_dict[N, E, G](
     data: object,
     *,
-    node_converter: ConversionFunc[Any, N] = _unchanged,
-    edge_converter: ConversionFunc[Any, E] = _unchanged,
-    graph_converter: ConversionFunc[Any, G] = _unchanged,
+    node_converter: ConversionFunc[Any, N] = identity,
+    edge_converter: ConversionFunc[Any, E] = identity,
+    graph_converter: ConversionFunc[Any, G] = identity,
 ) -> Graph[Any, N, E, G]:
     """Construct a graph from a plain dictionary representation, validating it first, with the converters of its values.
 
@@ -273,9 +315,9 @@ def from_dict[N, E, G](
 def from_json[N, E, G](
     data: str | bytes,
     *,
-    node_converter: ConversionFunc[Any, N] = _unchanged,
-    edge_converter: ConversionFunc[Any, E] = _unchanged,
-    graph_converter: ConversionFunc[Any, G] = _unchanged,
+    node_converter: ConversionFunc[Any, N] = identity,
+    edge_converter: ConversionFunc[Any, E] = identity,
+    graph_converter: ConversionFunc[Any, G] = identity,
 ) -> Graph[str, N, E, G]:
     """Construct a graph from its JSON representation, validating it first, with the converters of its values.
 

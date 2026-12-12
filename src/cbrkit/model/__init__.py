@@ -18,17 +18,17 @@ Similarity Values:
   subclasses of `cbrkit.typing.Sim` that `SerializedFloat` serializes by their kind in pydantic models.
 
 Changes:
-- `Changes` holds the items `Add`, `Update` and `Remove` that retain, maintenance, and applications make to a storage,
-  each with its `Rule` and reason, and the `Review` of the stored cases they are based on.
+- `Changes` holds the items `Add`, `Update` and `Remove` of `cbrkit.typing` that retain, maintenance,
+  and applications make to a storage, each with its `Rule` and reason, and the `Review` of the stored cases they are based on.
   An `Add` with a key inserts the case under it and conflicts with a stored case of that key,
   one without a key gets a key that the storage allocates.
-  A `Planner` such as `cbrkit.maintain.Maintainer` plans purely from the stored cases and the inputs of a run,
-  `Changes.apply` writes the changes as one mutation of a storage,
+  A planner such as `cbrkit.maintain.Maintainer.plan` plans purely from the stored cases and the inputs of a run
+  and returns the `Changes`, `apply` writes them as one mutation of a storage if it holds the cases they were planned on,
   and `replan` reads the storage, plans, and applies, planning again if the storage changed in between.
 
 Explanations:
-- `Explanation` and `GraphExplanation` break a similarity down for user interfaces,
-  see `cbrkit.sim.explain`.
+- `cbrkit.typing.Explanation` and `GraphExplanation` break a similarity down for user interfaces,
+  see `cbrkit.sim.explain`, and serialize as the `explanation` of a `Hit`.
 
 Graph Module:
 - The `cbrkit.model.graph` submodule provides a `Graph` data structure
@@ -48,26 +48,12 @@ Example:
     'case1'
 """
 
-from . import case, changes, explanation, graph, result, similarity
-from .case import Case, problem, solution, with_solution
-from .changes import (
-    Add,
-    Category,
-    Change,
-    Changes,
-    Planner,
-    Remove,
-    Review,
-    Rule,
-    Update,
-    replan,
-)
-from .explanation import Explanation, GraphExplanation
+from . import changes, graph, result, similarity
+from .changes import Category, Changes, Review, apply, replan
 from .result import Hit, QueryResult, Result, Step
 from .similarity import (
     Alignment,
     AttributeValueSim,
-    ChangeSim,
     CritiqueSim,
     GraphSim,
     SequenceSim,
@@ -75,37 +61,23 @@ from .similarity import (
 )
 
 __all__ = [
-    "Add",
     "Alignment",
     "AttributeValueSim",
-    "Case",
     "Category",
-    "Change",
-    "ChangeSim",
     "Changes",
     "CritiqueSim",
-    "Explanation",
-    "GraphExplanation",
     "GraphSim",
     "Hit",
-    "Planner",
     "QueryResult",
-    "Remove",
     "Result",
     "Review",
-    "Rule",
     "SequenceSim",
     "SerializedFloat",
     "Step",
-    "Update",
-    "case",
+    "apply",
     "changes",
-    "explanation",
     "graph",
-    "problem",
     "replan",
     "result",
     "similarity",
-    "solution",
-    "with_solution",
 ]

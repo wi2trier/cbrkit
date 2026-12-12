@@ -48,12 +48,13 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 - `cbrkit.spec`: Declarative, serializable specifications of the measure and the phases of a case base, inferred by heuristics and refined by a language model.
 - `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP.
 - `cbrkit.eval`: Retrieval metrics such as precision, recall, and nDCG as typed objects.
-- `cbrkit.model`, `cbrkit.typing`, `cbrkit.errors`, `cbrkit.helpers`, `cbrkit.schema`: Result models, protocols for custom functions, exceptions, helpers, and the serialized forms of all functions as immutable `Family` sets of dataclasses.
+- `cbrkit.model`, `cbrkit.typing`, `cbrkit.errors`, `cbrkit.helpers`, `cbrkit.schema`: Result models, the protocols and records (`Case`, `Patch`, `Add`, `Update`, `Remove`) for custom functions, exceptions, helpers, and the serialized forms of all functions as immutable `Family` sets of dataclasses.
   A `Family` is an immutable set of serializable dataclasses that share a `kind` tag, which validates and serializes its members by that tag and builds the JSON Schema offering all of them.
+  The kind of a member is the name of its class in snake case (`GeometricMean` is `geometric_mean`, `BM25` is `bm25`), so classes declare no tag and renaming a class changes its kind.
 
 Classes use CapWords names with all-caps acronyms (`Levenshtein`, `HTTP`, `BM25`), and functions use snake_case.
 Functions with effects, such as storages, embedders, language models and rerankers, are asynchronous, while measures and adaptations are synchronous and pure.
-Every name has one public path, the export of its package (`cbrkit.retrieve.rerank.HTTP`).
+Every name is exported by its package (`cbrkit.retrieve.rerank.HTTP`), which is its documented path.
 
 ## Installation
 
@@ -70,9 +71,7 @@ The core needs no extra, the optional dependencies are grouped as follows (`all`
 - **Graphs:** `bpmn` (BPMN 2.0 documents), `graphs` (NetworkX and rustworkx), `graphviz`
 - **Data:** `fastexcel` (xlsx), `sql` (SQLAlchemy), `lancedb`, `pgvector`, `sqlite-vec`, `zvec`
 
-Names that need an extra, such as `cbrkit.sim.embed.SentenceTransformers`, are imported on first access, so `import cbrkit` stays fast, and a missing extra raises an `AttributeError` that names it.
-Setting `CBRKIT_EAGER_IMPORTS=1` imports every installed backend right away, which tools like pdoc need.
-Frozen applications built with PyInstaller need `--collect-submodules cbrkit` and `module_collection_mode={"cbrkit": "pyz+py"}`, because the lazy names are read from the sources.
+Names that need an extra, such as `cbrkit.sim.embed.SentenceTransformers`, are imported on first access, so `import cbrkit` stays fast, and a missing extra raises an `AttributeError` that names it when the name is read from its module (`cbrkit.sim.embed.SentenceTransformers`), while a `from` import raises the plain `ImportError`.
 
 ## Quickstart: Library
 
@@ -91,7 +90,7 @@ A similarity measure compares a case and a query, `AttributeValue` applies one p
 ... )
 >>> retriever = cbrkit.retrieve.Retriever(measure=measure, limit=3)
 >>> query = {"price": 10000, "year": 2010, "manufacturer": "audi"}
->>> result = cbrkit.cycle.run_query(casebase, query, retriever)
+>>> result = cbrkit.cycle.run_query_sync(casebase, query, retriever)
 >>> result.ranking
 (990, 526, 496)
 >>> result.similarities[990]
@@ -99,12 +98,12 @@ AttributeValueSim(value=0.99959, similarities=frozendict({'price': 0.99918, 'yea
 
 ```
 
-Custom measures are plain functions `f(case, query)`, and batch functions score a list of pairs at once (see `cbrkit.helpers`).
-The numeric, date, string and generic measures score whole columns with numpy and rapidfuzz, and an executor spreads large case bases over processes (see `cbrkit.retrieve`).
-The other phases follow the same protocol, so `cbrkit.cycle.run_query(storage, query, retriever, reuser, reviser, retainer)` runs the whole cycle in order (see `cbrkit.cycle`).
+Custom measures are plain functions `f(case, query)`, and a function with a `batch` method scores a list of pairs at once (see `cbrkit.typing.BatchPairFunc` and `cbrkit.helpers.BatchFunc`).
+The numeric, date, string and generic measures score whole columns with numpy and rapidfuzz, and a `cbrkit.parallel.Parallel` executor spreads large case bases over processes (see `cbrkit.retrieve`).
+The other phases follow the same protocol, so `cbrkit.cycle.run_query_sync(storage, query, retriever, reuser, reviser)` runs the cycle up to the solutions in order (see `cbrkit.cycle`).
 
-`run_query` is `asyncio.run` around `run_query_async`, the engine that applications with an event loop await.
-It awaits the functions with effects and runs the pure ones in a worker thread, from which measures that embed or generate await their models (see `cbrkit.helpers.wait`).
+`run_query_sync` is `cbrkit.aio.run_sync` around `run_query`, the engine that applications with an event loop await.
+Effects are asynchronous and pure functions are synchronous: every function of the cycle and every embedding, generation, and rerank function is a coroutine function that the engine awaits, while measures and adaptations are plain functions that the pure phases run in a worker thread, from which measures that embed or generate wait for their models with `cbrkit.aio.run_sync` (see `cbrkit.aio`).
 Retrieved cases solve other problems, so a reuser adapts them to the query and proposes the best solution, or as many as its `limit` keeps.
 A retainer stores the solutions that reach it in its storage as one mutation, planned again if the storage changed in between, and the result holds the changes with their reasons:
 
@@ -121,7 +120,7 @@ A retainer stores the solutions that reach it in its storage as one mutation, pl
 Maintenance reviews the whole case base outside the cycle and plans its changes purely, which `cbrkit.model.replan(maintainer, storage)` applies (see `cbrkit.maintain`).
 
 Cases and queries are always of the same type, and any value is its own problem and solution.
-`cbrkit.model.Case` splits a case into a problem and a solution, and a query into a problem without a solution:
+`cbrkit.typing.Case` splits a case into a problem and a solution, and a query into a problem without a solution:
 retrievers and retainers compare the problems, reusers reuse the adapted solution for the problem of the query, and revisers assess the whole case.
 
 ## Quickstart: Specification and Command Line

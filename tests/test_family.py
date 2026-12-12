@@ -4,15 +4,17 @@ import dataclasses
 import json
 import subprocess
 import sys
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import cbrkit
 from cbrkit import spec
+from cbrkit._shared.docstrings import class_docs
 from cbrkit.adapt import ADAPTATIONS
-from cbrkit.schema import Family, class_docs
+from cbrkit.schema import Family, serializable, using
 from cbrkit.sim import MEASURES
 
 EQUALITY = {"kind": "equality"}
@@ -69,16 +71,16 @@ MEASURE_EXAMPLES = {
 }
 ADAPTATION_EXAMPLES = {
     "aggregate": {},
-    "attribute_value": {"attributes": {"price": {"kind": "aggregate"}}},
+    "attribute_value_adaptation": {"attributes": {"price": {"kind": "aggregate"}}},
     "null": {},
     "pipe": {"adaptations": [{"kind": "null"}]},
-    "regex": {"case_pattern": "a", "query_pattern": "b", "replacement": "c"},
+    "regex_adaptation": {"case_pattern": "a", "query_pattern": "b", "replacement": "c"},
     "rewrite": {
         "model": "writer",
         "instructions": "Adapt the case.",
         "attributes": ["price"],
     },
-    "union": {},
+    "merge": {},
 }
 READ = """
 import sys
@@ -104,7 +106,10 @@ def test_every_builtin_kind_round_trips_in_a_fresh_process(tmp_path):
     configs = [
         sidecar({"kind": kind, **fields}) for kind, fields in MEASURE_EXAMPLES.items()
     ] + [
-        sidecar(EQUALITY, reuse={"adaptation": {"kind": kind, **fields}})
+        sidecar(
+            EQUALITY,
+            reuse={"adaptation": {"kind": kind, **fields}, "measure": EQUALITY},
+        )
         for kind, fields in ADAPTATION_EXAMPLES.items()
     ]
     paths = []
@@ -145,7 +150,6 @@ def test_every_kind_documents_its_fields():
     others = [
         cbrkit.sim.Aggregator,
         cbrkit.model.AttributeValueSim,
-        cbrkit.model.ChangeSim,
         cbrkit.model.CritiqueSim,
         cbrkit.model.GraphSim,
         cbrkit.model.SequenceSim,
@@ -154,13 +158,13 @@ def test_every_kind_documents_its_fields():
         cbrkit.revise.Reviser,
         cbrkit.retain.Retainer,
         cbrkit.maintain.Maintainer,
-        cbrkit.eval.common.Metric,
+        cbrkit.eval.Metric,
     ]
     undocumented = [
         f"{cls.__name__}.{f.name}"
         for cls in [*(c for family in families for c in family.members), *others]
         for f in dataclasses.fields(cls)
-        if f.init and f.name != "kind" and f.name not in class_docs(cls)[1]
+        if f.init and f.name not in class_docs(cls)[1]
     ]
 
     assert len(families) == 10
@@ -172,3 +176,42 @@ def test_named_family_needs_its_members() -> None:
 
         class Holder(BaseModel):
             measure: Annotated[Any, Family("measure")]
+
+
+def test_member_resolves_the_family_it_nests_by_name() -> None:
+    adapter = TypeAdapter(cbrkit.sim.AttributeValue)
+    measure = adapter.validate_python({"attributes": {"a": EQUALITY}})
+
+    assert adapter.dump_python(measure)["attributes"]["a"]["kind"] == "equality"
+
+
+def test_members_declare_no_kind_field() -> None:
+    @cbrkit.schema.serializable
+    @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+    class Tagged:
+        kind: str = "tagged"
+
+    with pytest.raises(TypeError, match="has a kind field"):
+        Family("measure", (Tagged,))
+
+
+def test_derived_families_leave_the_registration_of_their_members():
+    @serializable
+    @dataclass(slots=True, frozen=True, kw_only=True)
+    class Left:
+        """The left one."""
+
+    @serializable
+    @dataclass(slots=True, frozen=True, kw_only=True)
+    class Right:
+        """The right one."""
+
+    left = Family("side", (Left,))
+    right = Family("side", (Right,))
+
+    with using(right):
+        _ = left | right
+
+    assert (left | right).by_kind.keys() == {"left", "right"}
+    assert vars(Left)["__families__"] == {"side": left}
+    assert vars(Right)["__families__"] == {"side": right}

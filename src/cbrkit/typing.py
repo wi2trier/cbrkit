@@ -1,141 +1,121 @@
-"""Protocols and type aliases of the functions and data of cbrkit, every one replaceable by a custom implementation.
+"""The contract of cbrkit: the protocols that every part of it plugs into and the records they exchange.
 
-They are the contracts that cbrkit implements and depend on the standard library and numpy only,
+Everything here depends on the standard library, numpy, and the shared infrastructure of `cbrkit._shared` only,
+and every protocol can be implemented by a class or function of your own, which then works exactly like a built-in one.
+Building blocks depend on these protocols, never on concrete implementations,
 how configurations and results serialize is up to `cbrkit.schema` and `cbrkit.model`.
+A protocol lives here if a host plausibly implements it to plug in behavior and library code depends on it at runtime.
+Capabilities that only the serialized reference configurations of `cbrkit.spec` and `cbrkit.system` probe
+live beside them and probe the concrete reference classes, such as `cbrkit.spec.ValueTypedFunc`.
 
 Cases and queries are always of the same type `V`, any value is its own problem and solution,
-and `cbrkit.model.Case` splits a case into a problem and a solution, see `cbrkit.model`.
+and `Case` splits a case into a problem and a solution.
 
 - Similarities: `Float` is the bound of every similarity, a float or a `Sim` with details.
-- Pairs: `PairFunc` and `BatchPairFunc` are the shapes of the measures and adaptations, marked as batch functions by `Batched`.
-- Measures: `SimFunc` and `BatchSimFunc` compare a case with a query, `AnySimFunc` is either of them,
-  `ColumnSimFunc` and `MatrixSimFunc` score many pairs at once with numpy,
-  and `AttributeGetter` and `PoolingFunc` are their building blocks.
-- Adaptations: `AdaptationFunc` and `BatchAdaptationFunc` adapt a case to a query, `AnyAdaptationFunc` is either of them.
-- The cycle: `CbrFunc` and `AsyncCbrFunc` are its functions over `Batches` with `Results`,
-  the retrievers, reusers, revisers, and retainers.
+- Pairs: `PairFunc` is the shape of every measure and adaptation, a function of a case and a query,
+  with `SimFunc` and `AdaptationFunc` as its two uses.
+  Optional capabilities that building blocks probe with `isinstance`:
+  `BatchPairFunc` scores many pairs at once, `ColumnSimFunc` and `MatrixSimFunc` do so with numpy,
+  and `Explainable` breaks a similarity down.
+- Aggregation: `PoolingFunc` pools floats and `AggregatorFunc` aggregates the similarities of a case,
+  with the capabilities `WeightedPoolingFunc`, `ColumnPoolingFunc`, and `WeightedAggregatorFunc`.
+- The cycle: `CbrFunc` is every phase, a function of `Batch`es that returns `Selection`s,
+  run on a `CaseSource`.
+- Storage: `Index` and `Storage` hold the cases,
+  `Patch` is one mutation of a `Storage`,
+  and `Add`, `Update`, and `Remove` are the changes with their reasons that planners turn into patches, any of them an `Edit`.
 - Effects: `EmbeddingFunc`, `GenerationFunc`, and `RerankFunc` are the models of the host.
-- Storage: `Index`, `FilterableIndex`, and `Storage` hold the cases.
-- Data: `Casebase`, `SimMap`, `JsonEntry`, and the other aliases.
+  Like `CbrFunc` and the storages, they are asynchronous, implemented with `async def` and awaited by the library,
+  while the pure protocols above are synchronous, see `cbrkit.aio`.
+- Evaluation: `EvalMetricFunc` scores a ranking and `ScoreMetricFunc` compares scores.
+- Data: `Case`, `Casebase`, `SimMap`, `Explanation`, and the other aliases and records.
 """
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from copy import replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, SupportsFloat, runtime_checkable
+from types import MappingProxyType
+from typing import (
+    Any,
+    NamedTuple,
+    Protocol,
+    SupportsFloat,
+    final,
+    overload,
+    runtime_checkable,
+)
 
 import numpy as np
 import numpy.typing as npt
 
+from ._shared.changes import Add, Change, Edit, JsonEntry, Remove, Rule, Update
+
 __all__ = [
     "AdaptationFunc",
-    "AnyAdaptationFunc",
-    "AnyCbrFunc",
-    "AnySimFunc",
-    "AsyncCbrFunc",
+    "Add",
+    "AggregatorFunc",
     "AttributeGetter",
-    "BatchAdaptationFunc",
+    "Batch",
     "BatchPairFunc",
-    "BatchSimFunc",
-    "Batched",
-    "Batches",
+    "Case",
+    "CaseSource",
     "Casebase",
     "CbrFunc",
+    "Change",
     "ColumnPoolingFunc",
     "ColumnSimFunc",
     "ConversionFunc",
+    "Edit",
     "EmbeddingFunc",
     "EvalMetricFunc",
+    "Explainable",
+    "Explanation",
     "FilePath",
-    "FilterableIndex",
     "Float",
     "GenerationFunc",
-    "GroupCasebase",
-    "HasValue",
+    "GraphExplanation",
     "Index",
-    "JsonDict",
     "JsonEntry",
     "MatrixSimFunc",
     "NumpyArray",
     "PairFunc",
+    "Patch",
     "PoolingFunc",
-    "QueryCaseMatrix",
+    "QueryEmbeddingFunc",
+    "Remove",
     "RerankFunc",
-    "Results",
+    "Rule",
+    "ScoreMetricFunc",
+    "Selection",
     "Sim",
     "SimFunc",
     "SimMap",
     "SimSeq",
     "SparseVector",
     "Storage",
+    "Unbounded",
+    "Update",
+    "WeightedAggregatorFunc",
     "WeightedPoolingFunc",
+    "problem",
+    "solution",
+    "with_solution",
 ]
 
-type JsonEntry = (
-    Mapping[str, JsonEntry] | Sequence[JsonEntry] | str | int | float | bool | None
-)
-"""A JSON value: an object, an array, a string, a number, a boolean, or null."""
-type JsonDict = dict[str, JsonEntry]
-"""A JSON object by its keys."""
 type NumpyArray = npt.NDArray[np.float64]
 """A numpy array of floats, such as an embedding."""
 type SparseVector = dict[int, float]
 """A sparse vector of its nonzero values by dimension, such as a BM25 or SPLADE embedding."""
-
-
-class HasValue[T](Protocol):
-    """An object holding a value, such as a graph node or a provider response."""
-
-    @property
-    def value(self) -> T:
-        """The held value."""
-        ...
-
-
-class Index[K, V](Protocol):
-    """Cases that are read and replaced, asynchronously since a storage does I/O.
-
-    It holds the cases of a database, the index of a retriever, or the cases that a run reads once.
-    Every storage of `cbrkit.indexable` implements it, those that add cases with keys they allocate
-    implement `Storage` as well.
-    """
-
-    async def get_index(self) -> Casebase[K, V]:
-        """Return the current cases."""
-        ...
-
-    async def has_index(self) -> bool:
-        """Return whether the cases have been created."""
-        ...
-
-    async def put_index(self, data: Casebase[K, V], /) -> None:
-        """Replace all cases with the given ones."""
-        ...
-
-
-class FilterableIndex[K, V, W](Index[K, V], Protocol):
-    """`Index` extended with WHERE-style mutators.
-
-    `W` is the backend's native predicate type (`sa.ColumnElement[bool]`
-    for the SQLAlchemy storages, a SQL string for LanceDB), passed through
-    to the backend unchanged.
-    """
-
-    async def keys_where(self, where: W, /) -> Collection[K]:
-        """Return keys matching the given filter predicate."""
-        ...
-
-    async def get_where(self, where: W, /) -> Casebase[K, V]:
-        """Return the typed cases matching the given filter predicate, such as the rows of retrieved keys."""
-        ...
-
-    async def delete_where(self, where: W, /) -> Collection[K]:
-        """Delete rows matching the filter, returning the affected keys."""
-        ...
-
-    async def replace_where(self, where: W, data: Casebase[K, V], /) -> Collection[K]:
-        """Atomically replace the subset matched by `where` with `data`."""
-        ...
+type FilePath = str | Path
+"""A path of a file or folder, as a string or a `pathlib.Path`."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -146,6 +126,7 @@ class Sim:
     while equality also compares the details.
     Subclasses such as `cbrkit.model.AttributeValueSim` add details,
     which results keep through JSON by their kind, see `cbrkit.model.SerializedFloat`.
+    `copy.replace(sim, value=...)` rescales a similarity and keeps its details.
 
     Args:
         value: The similarity.
@@ -180,106 +161,114 @@ type Float = float | Sim
 `float(sim)` gives the number of both.
 """
 
-
-type FilePath = str | Path
-"""A path of a file or folder, as a string or a `pathlib.Path`."""
 type Casebase[K, V] = Mapping[K, V]
-"""The cases by their keys, split into problem and solution if they are `cbrkit.model.Case`s."""
-type GroupCasebase[K, V] = Casebase[tuple[K, ...], tuple[V, ...]]
-"""A casebase whose cases are groups of source cases, keyed by their source keys."""
+"""The cases by their keys, split into problem and solution if they are `Case`s."""
 type SimMap[K, S: Float = float] = Mapping[K, S]
 """The similarities of the cases by their keys."""
 type SimSeq[S: Float = float] = Sequence[S]
 """The similarities of a sequence of pairs, in their order."""
-type QueryCaseMatrix[Q, C, V] = Mapping[Q, Mapping[C, V]]
-"""Values by query key and case key, such as the similarities of every query to every case."""
-type Batches[K, V] = Sequence[tuple[Casebase[K, V], V]]
-"""The (casebase, query) pairs that a function of the CBR cycle takes, see `CbrFunc`."""
-type Results[K, V, S: Float = float] = Sequence[tuple[Casebase[K, V], SimMap[K, S]]]
-"""The cases that a function of the CBR cycle keeps for every batch with their scores, see `CbrFunc`."""
+type ConversionFunc[U, V] = Callable[[U], V]
+"""Converts a single value from type U to type V."""
+type AttributeGetter = Callable[[Any, str], Any]
+"""Reads an attribute of a value by its name, raising a `LookupError` if it is missing."""
 
 
-class Batched(Protocol):
-    """Marker base of the batch protocols such as `BatchSimFunc`.
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Case[P, R]:
+    """A case split into the description of its problem and its solution.
 
-    Classes deriving from a batch protocol are batch functions,
-    and plain functions become ones with the `cbrkit.helpers.batched` decorator.
-    `cbrkit.helpers.batchify` and `cbrkit.helpers.unbatchify` rely on this marking
-    instead of guessing by the signature.
+    Cases and queries are always of the same type.
+    Any other value is an unsplit case, its own problem and solution, as are the queries of its casebase.
+    In a casebase of split cases, a query is a `Case` without a solution,
+    and the phases of the cycle compare what fits:
+    retrievers and retainers compare problems,
+    reusers adapt the case and reuse its solution for the problem of the query,
+    revisers assess the whole case for the query,
+    and maintainers compare problems and, for the consistency of the cases, solutions.
+    Split cases are built by the host,
+    while the case base files of `cbrkit.io` and `cbrkit.spec` hold unsplit cases.
+
+    Args:
+        problem: Description of the problem.
+        solution: The solution of the problem, None for a query.
+
+    Examples:
+        >>> from cbrkit.cycle import run_query_sync
+        >>> from cbrkit.retrieve import Retriever
+        >>> from cbrkit.sim.numbers import Linear
+        >>> casebase = {0: Case(problem=10.0, solution="small"), 1: Case(problem=90.0, solution="large")}
+        >>> run_query_sync(casebase, Case(problem=80.0), Retriever(measure=Linear(max_distance=100), limit=1)).casebase
+        {1: Case(problem=90.0, solution='large')}
     """
+
+    problem: P
+    solution: R | None = None
+
+
+def problem[P, V](case: Case[P, Any] | V, /) -> P | V:
+    """The problem of a split case, an unsplit case itself.
+
+    Examples:
+        >>> problem(Case(problem="flat tire", solution="patch it")), problem("flat tire")
+        ('flat tire', 'flat tire')
+    """
+    return case.problem if isinstance(case, Case) else case
+
+
+def solution[R, V](case: Case[Any, R] | V, /) -> R | None | V:
+    """The solution of a split case, an unsplit case itself.
+
+    Examples:
+        >>> solution(Case(problem="flat tire", solution="patch it")), solution("flat tire")
+        ('patch it', 'flat tire')
+    """
+    return case.solution if isinstance(case, Case) else case
+
+
+@overload
+def with_solution[P, R](case: Case[P, Any], solution: R, /) -> Case[P, R]: ...
+@overload
+def with_solution[R](case: R, solution: R, /) -> R: ...
+def with_solution[P, R](case: Case[P, Any] | R, solution: R, /) -> Case[P, R] | R:
+    """A split case with another solution, the solution itself for an unsplit case, such as in an adaptation.
+
+    Examples:
+        >>> with_solution(Case(problem="flat tire", solution="patch it"), "replace it"), with_solution("flat", "fixed")
+        (Case(problem='flat tire', solution='replace it'), 'fixed')
+    """
+    return replace(case, solution=solution) if isinstance(case, Case) else solution
 
 
 class PairFunc[V, R](Protocol):
-    """A function of a case and a query, such as a similarity or an adaptation function."""
+    """A function of a case and a query, the shape of every measure and adaptation."""
 
     def __call__(self, case: V, query: V, /) -> R:
         """Computes the result for the case and the query."""
         ...
 
 
-class BatchPairFunc[V, R](Batched, Protocol):
-    """A function of many (case, query) pairs at once, see `cbrkit.helpers.batchify`."""
-
-    def __call__(self, batches: Sequence[tuple[V, V]], /) -> Sequence[R]:
-        """Computes the result for every (case, query) pair, in their order."""
-        ...
+type SimFunc[V, S: Float = float] = PairFunc[V, S]
+"""Computes the similarity of a case to a query."""
+type AdaptationFunc[V] = PairFunc[V, V]
+"""Adapts a case to match a query."""
 
 
-class ConversionFunc[U, V](Protocol):
-    """Converts a single value from type U to type V."""
+@runtime_checkable
+class BatchPairFunc[V, R](PairFunc[V, R], Protocol):
+    """A pair function that also computes the results of many pairs at once, such as an embedding or a language model.
 
-    def __call__(
-        self,
-        value: U,
-        /,
-    ) -> V:
-        """Converts the value."""
-        ...
-
-
-class EmbeddingFunc[V, E](Protocol):
-    """Embeds many values at once, such as the texts of a provider request.
-
-    It is asynchronous like every function with effects, since a provider is remote or runs a model.
-    Measures that embed, such as `cbrkit.sim.embed.Embedding`, wait for it with `cbrkit.helpers.wait`.
+    It is called with a single pair like any pair function,
+    while `cbrkit.helpers.batchify` calls `batch` for many pairs instead of looping.
+    Natively batched classes derive from `cbrkit.helpers.BatchFunc` to get the pair call from `batch`.
     """
 
-    async def __call__(
-        self,
-        values: Sequence[V],
-        /,
-    ) -> Sequence[E]:
-        """Embeds the values, in their order."""
-        ...
-
-
-class SimFunc[V, S: Float = float](PairFunc[V, S], Protocol):
-    """Computes similarity between two values of type V."""
-
-    def __call__(
-        self,
-        case: V,
-        query: V,
-        /,
-    ) -> S:
-        """Computes the similarity of the case to the query."""
-        ...
-
-
-class BatchSimFunc[V, S: Float = float](BatchPairFunc[V, S], Protocol):
-    """Computes similarities for multiple value pairs in batch."""
-
-    def __call__(
-        self,
-        batches: Sequence[tuple[V, V]],
-        /,
-    ) -> SimSeq[S]:
-        """Computes the similarity of every (case, query) pair, in their order."""
+    def batch(self, pairs: Sequence[tuple[V, V]], /) -> Sequence[R]:
+        """Computes the result of every (case, query) pair, in their order."""
         ...
 
 
 @runtime_checkable
-class ColumnSimFunc[V](SimFunc[V, float], Protocol):
+class ColumnSimFunc[V](PairFunc[V, float], Protocol):
     """A similarity function that also scores whole columns of value pairs at once.
 
     The built-in numeric, date, string and generic measures implement it with numpy or rapidfuzz,
@@ -298,11 +287,11 @@ class ColumnSimFunc[V](SimFunc[V, float], Protocol):
 
 
 @runtime_checkable
-class MatrixSimFunc(SimFunc[NumpyArray, float], Protocol):
+class MatrixSimFunc(PairFunc[NumpyArray, float], Protocol):
     """A similarity function of vectors that also scores every case against every query at once.
 
     The dense metrics of `cbrkit.sim.embed` implement it,
-    and `cbrkit.retrieve.Embedding` scores a whole case base with it.
+    and `cbrkit.retrieve.Semantic` scores a whole case base with it.
     """
 
     def matrix(
@@ -315,125 +304,75 @@ class MatrixSimFunc(SimFunc[NumpyArray, float], Protocol):
         ...
 
 
-type AttributeGetter = Callable[[Any, str], Any]
-"""Reads an attribute of a value by its name, raising a `LookupError`, `AttributeError`, or `TypeError` if it is missing."""
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GraphExplanation:
+    """Mapping of a graph similarity in the order of the query elements.
 
-
-type AnySimFunc[V, S: Float = float] = SimFunc[V, S] | BatchSimFunc[V, S]
-"""A similarity or batch similarity function."""
-
-
-class CbrFunc[K, V, S: Float = float](Protocol):
-    """A function of the CBR cycle: a retriever, reuser, reviser, or retainer.
-
-    It takes a sequence of (casebase, query) batches
-    and returns the cases it keeps for every batch with their scores.
-    The returned cases may differ from the given ones,
-    for instance adapted cases in reuse or the cases as stored in retain.
-    Queries are of the type of the cases, `cbrkit.model.Case`s without a solution for split cases.
-    A function that is generic over the keys declares the key type on its `__call__`,
-    such as `cbrkit.retrieve.Retriever`, so it is typed without a casebase.
+    Args:
+        exact: Whether the mapping is proven optimal.
+        nodes: The mapped query nodes, with the node keys as query and case.
+        edges: The mapped query edges, with the edge keys as query and case.
+        unmapped_nodes: Keys of the query nodes without a counterpart.
+        unmapped_edges: Keys of the query edges without a counterpart.
+        node_coverage: Share of query nodes that are mapped.
+        edge_coverage: Share of query edges that are mapped.
     """
 
-    def __call__(self, batches: Batches[K, V], /) -> Results[K, V, S]:
-        """Returns the cases that the function keeps for every batch with their scores, in the order of the batches."""
-        ...
+    exact: bool
+    nodes: Sequence[Explanation]
+    edges: Sequence[Explanation]
+    unmapped_nodes: Sequence[Any]
+    unmapped_edges: Sequence[Any]
+    node_coverage: float
+    edge_coverage: float
 
 
-class AsyncCbrFunc[K, V, S: Float = float](Protocol):
-    """A function of the CBR cycle with effects, for instance a retriever of a database, a reranker, or a retainer.
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Explanation:
+    """Breakdown of a similarity, by attribute for records and by mapping for graphs.
 
-    Pure functions such as `cbrkit.retrieve.Retriever` implement `CbrFunc`,
-    which `cbrkit.cycle.run_async` runs in a worker thread.
+    Args:
+        similarity: The similarity.
+        query: The compared query value, or the key of a query node or edge.
+        case: The compared case value, or the key of a case node or edge.
+        weight: Relative importance within the parent attribute-value similarity.
+        contribution: Share of the parent similarity, only defined for mean pooling.
+        attributes: Breakdown of an attribute-value similarity by attribute.
+        graph: Breakdown of a graph similarity by mapped element.
     """
 
-    async def __call__(self, batches: Batches[K, V], /) -> Results[K, V, S]:
-        """Returns the cases that the function keeps for every batch with their scores, in the order of the batches."""
-        ...
+    similarity: float
+    query: Any = None
+    case: Any = None
+    weight: float | None = None
+    contribution: float | None = None
+    attributes: Mapping[str, Explanation] = field(default_factory=dict)
+    graph: GraphExplanation | None = None
 
 
-type AnyCbrFunc[K, V, S: Float = float] = CbrFunc[K, V, S] | AsyncCbrFunc[K, V, S]
-"""A synchronous or asynchronous function of the CBR cycle."""
+@runtime_checkable
+class Explainable[V](Protocol):
+    """A measure that breaks its similarities down for user interfaces, see `cbrkit.sim.explain`.
 
-
-class AdaptationFunc[V](PairFunc[V, V], Protocol):
-    """Adapts a case to match a query."""
-
-    def __call__(
-        self,
-        case: V,
-        query: V,
-        /,
-    ) -> V:
-        """Adapts the case to the query."""
-        ...
-
-
-class BatchAdaptationFunc[V](BatchPairFunc[V, V], Protocol):
-    """Adapts multiple case-query pairs in batch."""
-
-    def __call__(
-        self,
-        batches: Sequence[tuple[V, V]],
-        /,
-    ) -> Sequence[V]:
-        """Adapts the case of every (case, query) pair to its query, in their order."""
-        ...
-
-
-type AnyAdaptationFunc[V] = AdaptationFunc[V] | BatchAdaptationFunc[V]
-"""An adaptation or batch adaptation function."""
-
-
-class RerankFunc(Protocol):
-    """Scores documents for a query with a rerank model, such as a cross-encoder of the host.
-
-    It returns the scores by the positions of the documents and may leave out documents,
-    such as those beyond the `limit` best ones that an endpoint returns.
+    `cbrkit.sim.AttributeValue`, `cbrkit.sim.Combine`, and the graph measures implement it,
+    and the wrappers such as `cbrkit.sim.Transpose` delegate to the measure they wrap.
     """
 
-    async def __call__(
-        self,
-        query: str,
-        documents: Sequence[str],
-        /,
-        limit: int | None = None,
-    ) -> Mapping[int, float]:
-        """Scores the documents for the query by their positions, at least the `limit` best ones, all if None."""
+    def explain(self, case: V, query: V, similarity: Float, /) -> Explanation:
+        """Explains the similarity of the case to the query, a flat explanation if the measure did not compute it."""
         ...
 
 
-class GenerationFunc(Protocol):
-    """Generates a structured response for every prompt, such as a language model of the host.
+class PoolingFunc(Protocol):
+    """Pools multiple floats into a single representative value."""
 
-    It is asynchronous like every function with effects,
-    and measures and adaptations that generate, such as `cbrkit.sim.llm.Critique`, wait for it with `cbrkit.helpers.wait`.
-    """
-
-    async def __call__[T](
-        self,
-        prompts: Sequence[str],
-        response_type: type[T],
-        /,
-    ) -> Sequence[T]:
-        """Generates a response of the type for every prompt, in their order."""
-        ...
-
-
-class PoolingFunc[T](Protocol):
-    """Pools multiple values into a single representative value."""
-
-    def __call__(
-        self,
-        values: Sequence[T],
-        /,
-    ) -> T:
+    def __call__(self, values: Sequence[float], /) -> float:
         """Pools the values into one."""
         ...
 
 
 @runtime_checkable
-class WeightedPoolingFunc(PoolingFunc[float], Protocol):
+class WeightedPoolingFunc(PoolingFunc, Protocol):
     """A pooling function with a weighted variant, which `cbrkit.sim.Aggregator` calls with weights.
 
     Pooling functions without it receive the values multiplied by their weights.
@@ -461,7 +400,36 @@ class ColumnPoolingFunc(WeightedPoolingFunc, Protocol):
         ...
 
 
-class EvalMetricFunc(Protocol):
+class AggregatorFunc[K = str](Protocol):
+    """Aggregates the local similarities of a case, by key or by position, to a global one.
+
+    It is the aggregation of `cbrkit.sim.AttributeValue`, `cbrkit.sim.Combine`, and `cbrkit.retrieve.Blend`,
+    for instance `cbrkit.sim.Aggregator` with a pooling function and weights.
+    """
+
+    def __call__(self, similarities: SimMap[K, Float] | SimSeq[Float], /) -> float:
+        """Aggregates the similarities into one."""
+        ...
+
+
+@runtime_checkable
+class WeightedAggregatorFunc[K = str](AggregatorFunc[K], Protocol):
+    """An aggregator that weights its similarities and may split its result into their shares, which `cbrkit.sim.explain` shows."""
+
+    def weight(self, key: K, /) -> float:
+        """The weight of the similarity of a key."""
+        ...
+
+    def contributions(self, similarities: SimMap[K, Float], /) -> Mapping[K, float]:
+        """The share that every similarity has in the aggregated result, empty if the aggregation is no such sum."""
+        ...
+
+
+type ScoreMetricFunc = Callable[[Sequence[float], Sequence[float]], float]
+"""Compares the expected and the actual scores of the same cases, such as a correlation or an error, see `cbrkit.eval.compute_score_metrics`."""
+
+
+class EvalMetricFunc(Hashable, Protocol):
     """Evaluates the retrieved cases of one query against its relevance judgments, such as `cbrkit.eval.Metric`.
 
     Cases are given by their text,
@@ -475,6 +443,210 @@ class EvalMetricFunc(Protocol):
         ...
 
 
+class EmbeddingFunc[V, E](Protocol):
+    """Embeds many values at once, such as the texts of a provider request.
+
+    A local model runs its blocking work with `anyio.to_thread.run_sync`, not `cbrkit.aio.to_thread`, since it is an effect.
+    Measures that embed, such as `cbrkit.sim.embed.Embedding`, wait for it with `cbrkit.aio.run_sync`.
+    """
+
+    async def __call__(
+        self,
+        values: Sequence[V],
+        /,
+    ) -> Sequence[E]:
+        """Embeds the values, in their order."""
+        ...
+
+
+@runtime_checkable
+class QueryEmbeddingFunc[V, E](Protocol):
+    """An embedding function with another function for queries, such as an `cbrkit.sim.embed.EmbeddingCache`.
+
+    Retrievers embed their queries with it, so queries stay out of a persistent store.
+    """
+
+    @property
+    def queries(self) -> EmbeddingFunc[V, E]:
+        """The function that embeds queries."""
+        ...
+
+
+class GenerationFunc(Protocol):
+    """Generates a structured response for every prompt, such as a language model of the host.
+
+    Measures and adaptations that generate, such as `cbrkit.sim.llm.Critique`, wait for it with `cbrkit.aio.run_sync`.
+    """
+
+    async def __call__[T](
+        self,
+        prompts: Sequence[str],
+        response_type: type[T],
+        /,
+    ) -> Sequence[T]:
+        """Generates a response of the type for every prompt, in their order."""
+        ...
+
+
+class RerankFunc(Protocol):
+    """Scores documents for a query with a rerank model, such as a cross-encoder of the host.
+
+    It returns the scores by the positions of the documents and may leave out documents,
+    such as those beyond the `limit` best ones that an endpoint returns.
+    """
+
+    async def __call__(
+        self,
+        query: str,
+        documents: Sequence[str],
+        /,
+        limit: int | None = None,
+    ) -> Mapping[int, float]:
+        """Scores the documents for the query by their positions, at least the `limit` best ones, all if None."""
+        ...
+
+
+class Batch[K, V](NamedTuple):
+    """The input of a phase for one query: the cases to work on and the query.
+
+    Args:
+        casebase: The cases.
+        query: The query, a `Case` without a solution for split cases.
+    """
+
+    casebase: Casebase[K, V]
+    query: V
+
+
+class Selection[K, V, S: Float = float](NamedTuple):
+    """The output of a phase for one query: the cases that it keeps with their scores.
+
+    The cases may differ from those of the batch, for instance adapted cases in reuse.
+
+    Args:
+        casebase: The kept cases.
+        similarities: The score of every kept case.
+    """
+
+    casebase: Casebase[K, V]
+    similarities: SimMap[K, S]
+
+
+class CbrFunc[K, V, S: Float = float](Protocol):
+    """A function of the CBR cycle: a retriever, reuser, or reviser, or any function that keeps cases, such as a reranker.
+
+    It takes a `Batch` per query, a casebase with the query, and returns the `Selection` of every one,
+    the cases it keeps with their scores, in the order of the batches.
+    Every function of the cycle is asynchronous, since a retriever of a database or a reranker has effects,
+    and the pure phases of cbrkit, such as `cbrkit.retrieve.Retriever`, compute in a worker thread, see `cbrkit.aio.to_thread`.
+    Queries are of the type of the cases, `Case`s without a solution for split cases.
+    A function that is generic over the keys declares the key type on its `__call__`,
+    such as `cbrkit.retrieve.Retriever`, so it is typed without a casebase.
+    """
+
+    async def __call__(
+        self, batches: Sequence[Batch[K, V]], /
+    ) -> Sequence[Selection[K, V, S]]:
+        """Returns the cases that the function keeps for every batch with their scores, in the order of the batches."""
+        ...
+
+
+class Index[K, V](Protocol):
+    """Cases that are read, asynchronously since a storage does I/O.
+
+    It holds the cases of a database, the index of a retriever, or the cases that a run reads once.
+    Every storage of `cbrkit.indexable` implements it, those that add cases with keys they allocate
+    implement `Storage` as well.
+    A storage with a scope, such as a `Pgvector` storage, holds only the cases in it, which every method respects.
+    It declares the type of its keys, so interfaces that receive keys as text, such as JSON, parse them into that type once.
+    """
+
+    @property
+    def key_type(self) -> type[K]:
+        """The type of the keys, `int`, `str`, or `UUID`."""
+        ...
+
+    async def get_index(self) -> Casebase[K, V]:
+        """Return the current cases."""
+        ...
+
+    async def get_keys(self) -> Collection[K]:
+        """Return the keys of the current cases, without reading the cases."""
+        ...
+
+    async def get_cases(self, keys: Collection[K], /) -> Casebase[K, V]:
+        """Return the current cases of the keys, leaving out the keys that hold no case."""
+        ...
+
+
+type CaseSource[K, V] = Casebase[K, V] | Index[K, V] | None
+"""The cases of a run: a casebase, a storage whose current cases are read once,
+or None if the first function searches its own storage."""
+
+
+@final
+class Unbounded[K, V](Mapping[K, V]):
+    """The casebase of a run without a source, which a retriever of its own storage searches unrestricted.
+
+    It is a sentinel and holds no cases to read, so any access to its cases raises `TypeError`
+    instead of looking like an empty casebase, which holds none and is never searched unrestricted.
+
+    Examples:
+        >>> Unbounded()
+        Unbounded()
+        >>> len(Unbounded())
+        Traceback (most recent call last):
+        ...
+        TypeError: A run without a source has no casebase to read
+    """
+
+    __slots__ = ()
+
+    def __getitem__(self, key: K) -> V:
+        raise TypeError("A run without a source has no casebase to read")
+
+    def __iter__(self) -> Iterator[K]:
+        raise TypeError("A run without a source has no casebase to read")
+
+    def __len__(self) -> int:
+        raise TypeError("A run without a source has no casebase to read")
+
+    def __repr__(self) -> str:
+        return "Unbounded()"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Patch[K, V]:
+    """One mutation of a `Storage`: cases to write, delete, and add, with the cases it was planned on.
+
+    The helpers of `cbrkit.indexable` plan and check it, so a storage of your own reuses them.
+
+    Args:
+        upsert: Cases to insert or replace under their keys.
+        delete: Keys of the cases to delete.
+        add: Cases to add under new keys.
+        insert: Cases to add under their keys, which no stored case may have.
+        expected: The cases that the mutation was planned on, which the storage must hold exactly unless `partial`.
+            None opts out of the check, so a caller states that it plans on nothing.
+        partial: Whether `expected` holds only the cases that the mutation read, such as those of a few keys,
+            so cases stored since under other keys do not conflict,
+            but every expected case must be unchanged and a key that the mutation changes without having read it must hold no case.
+    """
+
+    upsert: Casebase[K, V] = MappingProxyType({})
+    delete: Collection[K] = ()
+    add: Sequence[V] = ()
+    insert: Casebase[K, V] = MappingProxyType({})
+    expected: Casebase[K, V] | None
+    partial: bool = False
+
+    @property
+    def empty(self) -> bool:
+        """Whether the patch changes nothing."""
+        return not (self.upsert or self.delete or self.add or self.insert)
+
+
+@runtime_checkable
 class Storage[K, V](Index[K, V], Protocol):
     """A storage of cases that allocates the keys of new cases, such as those that `cbrkit.retain` stores.
 
@@ -483,27 +655,15 @@ class Storage[K, V](Index[K, V], Protocol):
     so concurrent writers never receive the same key or overwrite each other's changes.
     """
 
-    async def patch_index(
-        self,
-        upsert: Casebase[K, V] | None = None,
-        delete: Collection[K] | None = None,
-        add: Sequence[V] = (),
-        *,
-        insert: Casebase[K, V] | None = None,
-        expected: Casebase[K, V] | None = None,
-    ) -> Sequence[K]:
+    async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
         """Insert, replace, delete, and add cases as one mutation.
 
         Args:
-            upsert: Cases to insert or replace under their keys.
-            delete: Keys of the cases to delete.
-            add: Cases to add under new keys.
-            insert: Cases to add under their keys, which no stored case may have.
-            expected: The cases that the mutation was planned on, unchecked if None.
+            patch: The mutation.
 
         Returns:
             The keys of the added cases in their order, by default
-            the integers after the largest key if the keys are integers, new UUIDv7 strings otherwise.
+            the integers after the largest key for `int` keys, new UUIDv7 values for `UUID` keys, and their strings for `str` keys.
 
         Raises:
             ValueError: If a key is both upserted and inserted, or written and deleted.

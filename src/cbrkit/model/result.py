@@ -1,25 +1,27 @@
 """Results of running the functions of the CBR cycle, see `cbrkit.cycle`."""
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, override
-
-from pydantic import ConfigDict, computed_field
+from typing import override
 
 from .._util import fuse_rankings, sim_map2ranking
-from ..schema import Model
-from ..typing import Casebase, JsonEntry, SimMap
-from .changes import Add, Changes, Update
-from .explanation import Explanation
-from .similarity import ChangeSim, SerializedFloat
+from ..schema import serializable
+from ..typing import Casebase, Explanation, GraphExplanation, JsonEntry, SimMap
+from .similarity import SerializedFloat
 
 __all__ = ["Hit", "QueryResult", "Result", "Step"]
 
+for _record in (Explanation, GraphExplanation):
+    _ = serializable(_record)
 
-class Hit[K, V, S: SerializedFloat](Model):
+
+# unlike a bound, the default of S also serializes the similarities of unparametrized results by their kind
+@serializable
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Hit[K, V, S: SerializedFloat = SerializedFloat]:
     """A case with its similarity to a query.
 
-    `model_dump(mode="json")` gives plain JSON, with graphs and `cbrkit.helpers.frozendict` cases in their serialized form.
+    Pydantic dumps it as plain JSON, with graphs and `cbrkit.helpers.frozendict` cases in their serialized form.
 
     Args:
         key: Key of the case in the casebase.
@@ -35,7 +37,9 @@ class Hit[K, V, S: SerializedFloat](Model):
     explanation: Explanation | None = None
 
 
-class QueryResult[K, V, S: SerializedFloat](Model):
+@serializable
+@dataclass(slots=True, frozen=True, kw_only=True)
+class QueryResult[K, V, S: SerializedFloat = SerializedFloat]:
     """Cases with their similarities to one query, ranked by similarity.
 
     Detailed similarities such as `AttributeValueSim` keep their details through JSON.
@@ -43,17 +47,20 @@ class QueryResult[K, V, S: SerializedFloat](Model):
     Args:
         query: The query.
         casebase: The cases kept for the query.
-        similarities: Similarity of every kept case to the query.
-    """
+        similarities: Similarity of every kept case to the query, a subset of the kept cases.
 
-    # the computed ranking is part of the dumped JSON, which validates back
-    model_config = ConfigDict(extra="ignore")
+    Raises:
+        ValueError: If a similarity belongs to a case that is not kept.
+    """
 
     query: V
     casebase: Casebase[K, V]
     similarities: SimMap[K, S]
 
-    @computed_field
+    def __post_init__(self) -> None:
+        if not self.similarities.keys() <= self.casebase.keys():
+            raise ValueError("The similarities belong to cases that are not kept")
+
     @property
     def ranking(self) -> tuple[K, ...]:
         """Keys of the cases by descending similarity."""
@@ -71,19 +78,12 @@ class QueryResult[K, V, S: SerializedFloat](Model):
             [Hit(key=1, value='a', score=1.0, explanation=None)]
         """
         return [
-            Hit.model_construct(
-                key=key, value=self.casebase[key], score=self.similarities[key]
-            )
+            Hit(key=key, value=self.casebase[key], score=self.similarities[key])
             for key in sim_map2ranking(self.similarities, limit)
         ]
 
-    @property
-    def changes(self) -> Changes[K, V]:
-        """The applied changes that stored the cases of a retain run, see `cbrkit.retain.Retainer`, empty otherwise."""
-        return _changes([self])
 
-
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Step[Q, T](Mapping[Q, T]):
     """Outputs of one function for every query, a read-only mapping of every query key to its output.
 
@@ -117,15 +117,18 @@ class Step[Q, T](Mapping[Q, T]):
         return len(self.outputs)
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Result[Q, K, V, S: SerializedFloat](Mapping[Q, QueryResult[K, V, S]]):
     """Results of every function of the cycle, see `cbrkit.cycle.run`.
 
     It maps every query key to the result of the last function for that query.
 
     Args:
-        steps: Results of the functions in the order in which they ran.
+        steps: Results of the functions in the order in which they ran, at least one.
         duration: Time spent in all functions in seconds.
+
+    Raises:
+        ValueError: If there are no steps.
 
     Examples:
         >>> result = Result(
@@ -144,6 +147,10 @@ class Result[Q, K, V, S: SerializedFloat](Mapping[Q, QueryResult[K, V, S]]):
 
     steps: Sequence[Step[Q, QueryResult[K, V, S]]]
     duration: float
+
+    def __post_init__(self) -> None:
+        if not self.steps:
+            raise ValueError("A result holds the results of at least one function")
 
     @override
     def __getitem__(self, query: Q) -> QueryResult[K, V, S]:
@@ -181,7 +188,7 @@ class Result[Q, K, V, S: SerializedFloat](Mapping[Q, QueryResult[K, V, S]]):
         """
         if len(self) == 1:
             return [
-                Hit.model_construct(key=hit.key, value=hit.value, score=hit.score)
+                Hit(key=hit.key, value=hit.value, score=hit.score)
                 for result in self.values()
                 for hit in result.hits(limit)
             ]
@@ -192,24 +199,6 @@ class Result[Q, K, V, S: SerializedFloat](Mapping[Q, QueryResult[K, V, S]]):
         )
 
         return [
-            Hit.model_construct(key=key, value=casebase[key], score=score)
+            Hit(key=key, value=casebase[key], score=score)
             for key, score in scores.items()
         ]
-
-    @property
-    def changes(self) -> Changes[K, V]:
-        """The applied changes that stored the cases of a retain run for every query, see `QueryResult.changes`."""
-        return _changes(self.values())
-
-
-def _changes[K, V](results: Iterable[QueryResult[K, V, Any]]) -> Changes[K, V]:
-    items: dict[K, Add[K, V] | Update[K, V]] = {}
-
-    for result in results:
-        for key, sim in result.similarities.items():
-            if not isinstance(sim, ChangeSim):
-                continue
-
-            items[key] = sim.change(key, result.casebase[key])
-
-    return Changes(items=list(items.values()), applied=True)
