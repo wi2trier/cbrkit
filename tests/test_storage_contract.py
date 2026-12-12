@@ -320,3 +320,19 @@ async def test_retrievers_search_the_text_of_their_storage(
     await storage.patch_index(Patch(delete=[k.a], expected=None))
 
     assert set((await retriever([Batch(Unbounded(), "red")]))[0].casebase) == {k.c}
+
+
+async def test_typed_patch_compares_defaulted_cases() -> None:
+    @dataclass(frozen=True, slots=True, eq=False)
+    class Record:
+        count: int = 0
+
+    storage = TypedStorage(
+        storage=InMemory[int, dict[str, int]]({0: {}}, key_type=int),
+        adapter=TypeAdapter(Record),
+    )
+    patch = Patch(upsert={0: Record(1)}, expected=await storage.get_index())
+    await storage.patch_index(patch)
+
+    with pytest.raises(Conflict):
+        await storage.patch_index(patch)
