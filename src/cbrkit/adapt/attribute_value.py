@@ -1,10 +1,10 @@
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any, Literal, override
+from dataclasses import dataclass
+from typing import Any, override
 
-from ..helpers import batchify, get_attribute, getitem_or_getattr, replace_attributes
+from ..helpers import BatchFunc, batchify, get_attribute, replace_attributes
 from ..schema import PythonOnly, serializable
-from ..typing import AttributeGetter, BatchAdaptationFunc
+from ..typing import AttributeGetter
 from ._nested import NestedAdaptation
 
 __all__ = ["AttributeValueAdaptation"]
@@ -12,7 +12,7 @@ __all__ = ["AttributeValueAdaptation"]
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class AttributeValueAdaptation[V](BatchAdaptationFunc[V]):
+class AttributeValueAdaptation[V](BatchFunc[V, V]):
     """Adapt values of attributes using specified adaptation functions.
 
     This class allows for the adaptation of multiple attributes of a case by applying
@@ -25,7 +25,7 @@ class AttributeValueAdaptation[V](BatchAdaptationFunc[V]):
 
     Args:
         attributes: Adaptation function of every adapted attribute by its name.
-        value_getter: Function to retrieve values from objects. Defaults to dictionary/attribute access.
+        value_getter: Function to retrieve values from objects, item access with attribute access as the fallback if None.
         case_builder: Function that builds the adapted case from the case and the
             adapted attributes. Defaults to a copy that supports mappings,
             dataclasses, and pydantic models, including immutable ones.
@@ -35,7 +35,7 @@ class AttributeValueAdaptation[V](BatchAdaptationFunc[V]):
         ...     "name": lambda x, y: x if x == y else y,
         ...     "age": lambda x, y: x if x > y else y,
         ... })
-        >>> func([
+        >>> func.batch([
         ...     ({"name": "Alice", "age": 30}, {"name": "Peter", "age": 25}),
         ...     ({"name": "Bob"}, {"name": "Bob", "age": 40}),
         ... ])
@@ -43,33 +43,32 @@ class AttributeValueAdaptation[V](BatchAdaptationFunc[V]):
     """
 
     attributes: Mapping[str, NestedAdaptation[Any]]
-    value_getter: PythonOnly[AttributeGetter] = getitem_or_getattr
+    value_getter: PythonOnly[AttributeGetter | None] = None
     case_builder: PythonOnly[Callable[[Any, Mapping[str, Any]], Any]] = (
         replace_attributes
     )
-    kind: Literal["attribute_value"] = field(default="attribute_value", repr=False)
 
     @override
-    def __call__(self, batches: Sequence[tuple[V, V]]) -> Sequence[V]:
-        updates: list[dict[str, Any]] = [{} for _ in batches]
+    def batch(self, pairs: Sequence[tuple[V, V]], /) -> Sequence[V]:
+        updates: list[dict[str, Any]] = [{} for _ in pairs]
 
         for name, func in self.attributes.items():
-            pairs = {
+            values = {
                 idx: (case_value, query_value)
-                for idx, (case, query) in enumerate(batches)
+                for idx, (case, query) in enumerate(pairs)
                 if (case_value := get_attribute(case, name, self.value_getter))
                 is not None
                 and (query_value := get_attribute(query, name, self.value_getter))
                 is not None
             }
 
-            if pairs:
-                adapted = batchify(func)(list(pairs.values()))
+            if values:
+                adapted = batchify(func)(list(values.values()))
 
-                for idx, value in zip(pairs, adapted, strict=True):
+                for idx, value in zip(values, adapted, strict=True):
                     updates[idx][name] = value
 
         return [
             self.case_builder(case, update)
-            for (case, _), update in zip(batches, updates, strict=True)
+            for (case, _), update in zip(pairs, updates, strict=True)
         ]

@@ -9,18 +9,18 @@ Computational Intelligence 17(2), 2001.
 """
 
 from collections.abc import Collection, Mapping
-from concurrent.futures import Executor
 from dataclasses import dataclass
 
-from .._phase import score_pairs
 from .._util import sorted_keys
 from ..errors import Refused
+from ..helpers import batchify
 from ..model import Category, Review
-from ..typing import AnySimFunc, Casebase, Float, QueryCaseMatrix
+from ..parallel import SERIAL, Parallel
+from ..typing import Batch, Casebase, Float, SimFunc
 
 __all__ = ["CATEGORIES", "Competence", "Matrix", "duplicates", "pairwise"]
 
-type Matrix[K] = QueryCaseMatrix[K, K, float]
+type Matrix[K] = Mapping[K, Mapping[K, float]]
 """Similarity of every case to every other case as query, `matrix[query][case]`."""
 
 CATEGORIES: tuple[Category, ...] = ("auxiliary", "support", "spanning", "pivotal")
@@ -29,10 +29,9 @@ CATEGORIES: tuple[Category, ...] = ("auxiliary", "support", "spanning", "pivotal
 
 def pairwise[K, V](
     casebase: Casebase[K, V],
-    measure: AnySimFunc[V, Float],
+    measure: SimFunc[V, Float],
     max_cases: int,
-    executor: Executor | None = None,
-    chunksize: int | None = None,
+    parallel: Parallel = SERIAL,
 ) -> Matrix[K]:
     """The similarities of all ordered pairs of distinct cases, scored in one batched call.
 
@@ -42,9 +41,7 @@ def pairwise[K, V](
         casebase: The cases.
         measure: Similarity of a case to another case as query.
         max_cases: Largest number of cases.
-        executor: Runs chunks of pairs in parallel, in the current thread if None.
-        chunksize: Number of pairs per call of the measure,
-            all pairs in one call without an executor and one chunk per available CPU with one if None.
+        parallel: Runs chunks of pairs in parallel, in the current thread by default.
 
     Raises:
         cbrkit.errors.Refused: If there are more cases than `max_cases`.
@@ -60,14 +57,15 @@ def pairwise[K, V](
         )
 
     keys = sorted_keys(casebase)
-    scored = score_pairs(
+    scored = parallel.map(
         [
-            ({case: casebase[case] for case in keys if case != query}, casebase[query])
+            Batch(
+                {case: casebase[case] for case in keys if case != query},
+                casebase[query],
+            )
             for query in keys
         ],
-        measure,
-        executor,
-        chunksize,
+        batchify(measure),
     )
 
     return {
@@ -225,9 +223,8 @@ class Competence[K]:
     def consistency[V](
         self,
         casebase: Casebase[K, V],
-        solution_measure: AnySimFunc[V, Float],
-        executor: Executor | None = None,
-        chunksize: int | None = None,
+        solution_measure: SimFunc[V, Float],
+        parallel: Parallel = SERIAL,
     ) -> dict[K, float]:
         """The mean similarity of the solution of every case to those of the other cases that solve it.
 
@@ -239,9 +236,7 @@ class Competence[K]:
         Args:
             casebase: The cases.
             solution_measure: Similarity of the solution of a case to that of another case as query.
-            executor: Runs chunks of pairs in parallel, in the current thread if None.
-            chunksize: Number of pairs per call of the measure,
-                all pairs in one call without an executor and one chunk per available CPU with one if None.
+            parallel: Runs chunks of pairs in parallel, in the current thread by default.
 
         Examples:
             >>> from cbrkit.sim.numbers import Linear
@@ -254,9 +249,9 @@ class Competence[K]:
             for key in sorted_keys(self.reachability)
             if len(self.reachability[key]) > 1
         ]
-        scored = score_pairs(
+        scored = parallel.map(
             [
-                (
+                Batch(
                     {
                         other: casebase[other]
                         for other in self.reachability[key] - {key}
@@ -265,9 +260,7 @@ class Competence[K]:
                 )
                 for key in solved
             ],
-            solution_measure,
-            executor,
-            chunksize,
+            batchify(solution_measure),
         )
 
         return {

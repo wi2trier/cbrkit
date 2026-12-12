@@ -8,43 +8,35 @@ so they are built in Python only.
 from collections import defaultdict
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast, override
+from typing import Any, override
 
-from .._util import get_value
-from ..helpers import (
-    batchify,
-    frozendict,
-    get_attribute,
-    getitem_or_getattr,
-    singleton,
-)
-from ..model import AttributeValueSim, Explanation
+from .._util import identity
+from ..helpers import BatchFunc, batchify, frozendict, get_attribute
+from ..model import AttributeValueSim
 from ..schema import PythonOnly, serializable
 from ..typing import (
-    AnySimFunc,
     AttributeGetter,
-    BatchSimFunc,
     ConversionFunc,
+    Explainable,
+    Explanation,
     Float,
-    HasValue,
+    SimFunc,
     SimSeq,
 )
-from ._explain import Explainable, explain, explain_attributes
+from ._explain import explain, explain_attributes
 from ._nested import NestedMeasure
-from .aggregator import Aggregator, default_aggregator
+from .aggregator import Aggregation, Aggregator
 
 __all__ = [
     "AttributeTable",
     "Cache",
     "Combine",
     "Transpose",
-    "transpose_singleton",
-    "transpose_value",
 ]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Transpose[V1, V2, S: Float](BatchSimFunc[V1, S], Explainable[V1]):
+class Transpose[V1, V2, S: Float](BatchFunc[V1, S], Explainable[V1]):
     """Transforms a similarity function from one type to another.
 
     Args:
@@ -57,7 +49,7 @@ class Transpose[V1, V2, S: Float](BatchSimFunc[V1, S], Explainable[V1]):
         ...     measure=Equality(),
         ...     conversion=lambda x: x.lower(),
         ... )
-        >>> sim([("A", "a"), ("b", "B")])
+        >>> sim.batch([("A", "a"), ("b", "B")])
         [1.0, 1.0]
     """
 
@@ -65,9 +57,9 @@ class Transpose[V1, V2, S: Float](BatchSimFunc[V1, S], Explainable[V1]):
     conversion: ConversionFunc[V1, V2]
 
     @override
-    def __call__(self, batches: Sequence[tuple[V1, V1]]) -> Sequence[S]:
+    def batch(self, pairs: Sequence[tuple[V1, V1]], /) -> Sequence[S]:
         return batchify(self.measure)(
-            [(self.conversion(x), self.conversion(y)) for x, y in batches]
+            [(self.conversion(x), self.conversion(y)) for x, y in pairs]
         )
 
     @override
@@ -77,46 +69,32 @@ class Transpose[V1, V2, S: Float](BatchSimFunc[V1, S], Explainable[V1]):
         )
 
 
-def transpose_value[V, S: Float](
-    func: AnySimFunc[V, S],
-) -> BatchSimFunc[HasValue[V], S]:
-    """Create a transposed similarity function that extracts values before comparing."""
-    return Transpose(measure=func, conversion=get_value)
-
-
-def transpose_singleton[V, S: Float](
-    func: AnySimFunc[V, S],
-) -> BatchSimFunc[tuple[V, ...], S]:
-    """Create a transposed similarity function that unwraps singleton tuples."""
-    return Transpose(measure=func, conversion=singleton)
-
-
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Combine[V, S: Float](BatchSimFunc[V, AttributeValueSim[S]], Explainable[V]):
+class Combine[V, S: Float](BatchFunc[V, AttributeValueSim[S]], Explainable[V]):
     """Combines several measures of the same values into one, keeping their similarities by name.
 
     Args:
         measures: The measures by name.
-        aggregator: Aggregates the similarities of the measures by their names.
+        aggregator: Aggregates the similarities of the measures by their names,
+            any `cbrkit.typing.AggregatorFunc` in Python and an `Aggregator` when serialized.
 
     Examples:
         >>> from cbrkit.sim.generic import Equality, Static
         >>> sim = Combine(measures={"equal": Equality(), "half": Static(value=0.5)})
-        >>> [float(value) for value in sim([("a", "a"), ("a", "b")])]
+        >>> [float(value) for value in sim.batch([("a", "a"), ("a", "b")])]
         [0.75, 0.25]
     """
 
     measures: Mapping[str, NestedMeasure[V, S]]
-    aggregator: Aggregator = default_aggregator
-    kind: Literal["combine"] = field(default="combine", repr=False)
+    aggregator: Aggregation = field(default_factory=Aggregator)
 
     @override
-    def __call__(self, batches: Sequence[tuple[V, V]]) -> SimSeq[AttributeValueSim[S]]:
-        named = {name: batchify(func)(batches) for name, func in self.measures.items()}
+    def batch(self, pairs: Sequence[tuple[V, V]], /) -> SimSeq[AttributeValueSim[S]]:
+        named = {name: batchify(func)(pairs) for name, func in self.measures.items()}
         rows = (
             {name: sims[idx] for name, sims in named.items()}
-            for idx in range(len(batches))
+            for idx in range(len(pairs))
         )
 
         return [
@@ -135,7 +113,7 @@ class Combine[V, S: Float](BatchSimFunc[V, AttributeValueSim[S]], Explainable[V]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Cache[V, U, S: Float](BatchSimFunc[V, S], Explainable[V]):
+class Cache[V, U, S: Float](BatchFunc[V, S], Explainable[V]):
     """Keeps the similarities of pairs in an explicit store to avoid computing them again.
 
     Args:
@@ -147,10 +125,10 @@ class Cache[V, U, S: Float](BatchSimFunc[V, S], Explainable[V]):
         >>> from cbrkit.sim.generic import Equality
         >>> store = {}
         >>> sim = Cache(measure=Equality(), store=store)
-        >>> sim([("a", "a"), ("b", "b")])
+        >>> sim.batch([("a", "a"), ("b", "b")])
         [1.0, 1.0]
-        >>> sim([("a", "a")])
-        [1.0]
+        >>> sim("a", "a")
+        1.0
         >>> len(store)
         2
     """
@@ -160,25 +138,28 @@ class Cache[V, U, S: Float](BatchSimFunc[V, S], Explainable[V]):
     conversion: ConversionFunc[V, U] | None = None
 
     @override
-    def __call__(self, batches: Sequence[tuple[V, V]]) -> SimSeq[S]:
-        transformed_batches = (
-            [(self.conversion(x), self.conversion(y)) for x, y in batches]
-            if self.conversion is not None
-            else cast(list[tuple[U, U]], batches)
-        )
+    def batch(self, pairs: Sequence[tuple[V, V]], /) -> SimSeq[S]:
+        convert = self.conversion or identity
+        keys = [(convert(x), convert(y)) for x, y in pairs]
         # the first index of every distinct pair that is not stored yet
         uncached: dict[tuple[U, U], int] = {}
+        results: dict[tuple[U, U], S] = {}
 
-        for idx, pair in enumerate(transformed_batches):
-            if pair not in uncached and pair not in self.store:
-                uncached[pair] = idx
+        for idx, key in enumerate(keys):
+            if key in results or key in uncached:
+                continue
 
-        uncached_sims = batchify(self.measure)(
-            [batches[idx] for idx in uncached.values()]
-        )
-        self.store.update(zip(uncached, uncached_sims, strict=True))
+            if key in self.store:
+                results[key] = self.store[key]
+            else:
+                uncached[key] = idx
 
-        return [self.store[pair] for pair in transformed_batches]
+        computed = batchify(self.measure)([pairs[idx] for idx in uncached.values()])
+        fresh = dict(zip(uncached, computed, strict=True))
+        results |= fresh
+        self.store.update(fresh)
+
+        return [results[key] for key in keys]
 
     @override
     def explain(self, case: V, query: V, similarity: Float) -> Explanation:
@@ -190,7 +171,7 @@ _OTHER = object()
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class AttributeTable[S: Float](BatchSimFunc[Any, S], Explainable[Any]):
+class AttributeTable[S: Float](BatchFunc[Any, S], Explainable[Any]):
     """Similarity measure chosen by a shared value of an attribute, such as the type of a node, or by a shared type.
 
     Pairs whose keys differ or are not listed get the `fallback` measure.
@@ -205,22 +186,21 @@ class AttributeTable[S: Float](BatchSimFunc[Any, S], Explainable[Any]):
     Examples:
         >>> from cbrkit.sim.generic import Equality, Static
         >>> sim = AttributeTable(attribute="type", entries={"a": Equality()}, fallback=Static(value=0.0))
-        >>> sim([({"type": "a", "v": 1}, {"type": "a", "v": 1}), ({"type": "b"}, {"type": "b"})])
+        >>> sim.batch([({"type": "a", "v": 1}, {"type": "a", "v": 1}), ({"type": "b"}, {"type": "b"})])
         [1.0, 0.0]
 
         Without an attribute, the measure is chosen by the name of the type of the values:
 
         >>> from cbrkit.sim.numbers import Linear
         >>> by_type = AttributeTable(entries={"str": Equality(), "int": Linear(max_distance=10)})
-        >>> by_type([("a", "a"), (1, 6)])
+        >>> by_type.batch([("a", "a"), (1, 6)])
         [1.0, 0.5]
     """
 
     entries: Mapping[str, NestedMeasure[Any, S]]
     attribute: str | None = None
     fallback: NestedMeasure[Any, S] | None = None
-    value_getter: PythonOnly[AttributeGetter] = getitem_or_getattr
-    kind: Literal["attribute_table"] = field(default="attribute_table", repr=False)
+    value_getter: PythonOnly[AttributeGetter | None] = None
 
     def _key(self, value: Any) -> Any:
         if self.attribute is None:
@@ -234,14 +214,14 @@ class AttributeTable[S: Float](BatchSimFunc[Any, S], Explainable[Any]):
 
         return key if key in self.entries and self._key(case) == key else _OTHER
 
-    def _measure(self, group: Any) -> AnySimFunc[Any, S] | None:
+    def _measure(self, group: Any) -> SimFunc[Any, S] | None:
         return self.fallback if group is _OTHER else self.entries[group]
 
     @override
-    def __call__(self, batches: Sequence[tuple[Any, Any]]) -> SimSeq[S]:
+    def batch(self, pairs: Sequence[tuple[Any, Any]], /) -> SimSeq[S]:
         groups: defaultdict[Any, list[int]] = defaultdict(list)
 
-        for idx, (case, query) in enumerate(batches):
+        for idx, (case, query) in enumerate(pairs):
             groups[self._group(case, query)].append(idx)
 
         results: dict[int, S] = {}
@@ -252,10 +232,10 @@ class AttributeTable[S: Float](BatchSimFunc[Any, S], Explainable[Any]):
             if measure is None:
                 raise KeyError(f"No measure for the pairs at {idxs}")
 
-            sims = batchify(measure)([batches[idx] for idx in idxs])
+            sims = batchify(measure)([pairs[idx] for idx in idxs])
             results.update(zip(idxs, sims, strict=True))
 
-        return [results[idx] for idx in range(len(batches))]
+        return [results[idx] for idx in range(len(pairs))]
 
     @override
     def explain(self, case: Any, query: Any, similarity: Float) -> Explanation:

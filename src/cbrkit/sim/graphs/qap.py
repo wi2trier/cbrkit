@@ -1,8 +1,8 @@
 import logging
 import math
-from collections.abc import Hashable
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from collections.abc import Hashable, Sequence
+from dataclasses import dataclass
+from typing import Annotated, override
 
 import numpy as np
 import scipy
@@ -51,6 +51,13 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
     flagged as `exact`.
 
     Args:
+        max_pairs: Number of node and edge pairs, the variables of the program, beyond which
+            the graphs are mapped with `LAP` instead, since the cost of the solver grows steeply with them.
+            Unlike the other budgets, it bounds the cost of every pair of graphs.
+            If a pair of a batch exceeds it, every pair of the batch with the same query is mapped with `LAP`,
+            so the ranking of a query compares similarities of one method,
+            unless a `cbrkit.parallel.Parallel` splits the pairs into chunks, each of which decides on its own.
+            Unbounded by default.
         max_expansions: Number of branch and bound nodes after which the solver returns
             the best mapping found so far.
             Unlike `timeout`, this budget gives the same result on every run.
@@ -75,14 +82,14 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
         >>> graph_x = from_dict(data_x)
         >>> graph_y = from_dict(data_y)
         >>> sim = QAP(node_measure=node_measure)
-        >>> sim([(graph_x, graph_x)])[0]
+        >>> sim(graph_x, graph_x)
         GraphSim(value=1.0,
             similarities=frozendict({'1': 1.0, '2': 1.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
             edge_similarities=frozendict({'e1': 1.0}),
             edge_mapping=frozendict({'e1': 'e1'}),
             exact=True)
-        >>> sim([(graph_x, graph_y)])[0]
+        >>> sim(graph_x, graph_y)
         GraphSim(value=0.5,
             similarities=frozendict({'1': 1.0, '2': 0.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
@@ -91,9 +98,9 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
             exact=True)
     """
 
+    max_pairs: Annotated[int, Field(ge=0)] | None = None
     max_expansions: Annotated[int, Field(ge=0)] | None = None
     timeout: Annotated[float, Field(ge=0)] | None = None
-    kind: Literal["qap"] = field(default="qap", repr=False)
 
     def assignment_constraint(
         self,
@@ -229,6 +236,30 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
             )
         )
 
+    def exceeds(self, sims: PairSimilarities[K]) -> bool:
+        """Whether a pair of graphs has more node and edge pairs than `max_pairs`, so it is mapped with `LAP`."""
+        return (
+            self.max_pairs is not None
+            and len(sims.nodes) + len(sims.edges) > self.max_pairs
+        )
+
+    @override
+    def batch(
+        self, pairs: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]], /
+    ) -> list[GraphSim[K]]:
+        sims = self.batch_pair_similarities(pairs)
+        # one pair beyond the budget maps every case of its query with LAP
+        exceeding = {
+            id(query)
+            for (_, query), pair_sims in zip(pairs, sims, strict=True)
+            if self.exceeds(pair_sims)
+        }
+
+        return [
+            self._solve(case, query, pair_sims, solver=id(query) not in exceeding)
+            for (case, query), pair_sims in zip(pairs, sims, strict=True)
+        ]
+
     @override
     def solve(
         self,
@@ -236,12 +267,29 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
         query: Graph[K, N, E, G],
         sims: PairSimilarities[K],
     ) -> GraphSim[K]:
+        return self._solve(case, query, sims, solver=not self.exceeds(sims))
+
+    def _solve(
+        self,
+        case: Graph[K, N, E, G],
+        query: Graph[K, N, E, G],
+        sims: PairSimilarities[K],
+        *,
+        solver: bool,
+    ) -> GraphSim[K]:
+        """Maps a pair of graphs with the solver, or with `LAP` alone if not `solver`."""
         node_pair_sims, edge_pair_sims = sims.nodes, sims.edges
         node_pairs = list(node_pair_sims)
         edge_pairs = list(edge_pair_sims)
-        # Without node pairs, the empty mapping is the only and thus optimal one.
-        selected, optimal = (
-            self.optimize(
+        selected: NumpyArray | None = None
+
+        if not node_pairs:
+            # Without node pairs, the empty mapping is the only and thus optimal one.
+            optimal = True
+        elif not solver:
+            optimal = False
+        else:
+            selected, optimal = self.optimize(
                 case,
                 query,
                 node_pairs,
@@ -251,16 +299,12 @@ class QAP[K: Hashable, N, E, G](BaseLAP[K, N, E, G], BaseGraphSimFunc[K, N, E, G
                     + [self.edge_weight * sim for sim in edge_pair_sims.values()]
                 ),
             )
-            if node_pairs
-            else (None, True)
-        )
-        node_mapping = (
+
+        node_mappings = [
             frozendict[K, K]()
             if selected is None
             else self.node_mapping(node_pairs, selected[: len(node_pairs)])
-        )
-
-        node_mappings = [node_mapping]
+        ]
 
         if not optimal:
             node_mappings.append(

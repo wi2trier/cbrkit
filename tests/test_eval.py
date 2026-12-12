@@ -1,3 +1,6 @@
+import json
+from typing import get_args
+
 import pytest
 
 import cbrkit
@@ -44,7 +47,7 @@ EXPECTED = {
 
 
 METRICS = cbrkit.eval.generate_metrics(
-    cbrkit.eval.common.QUERY_METRICS, ks=[None, 2], relevance_levels=[1, 2]
+    get_args(cbrkit.eval.MetricName.__value__), ks=[None, 2], relevance_levels=[1, 2]
 )
 
 
@@ -60,3 +63,18 @@ def test_custom_metric_and_aggregation() -> None:
         return float(len(qrel.keys() & run.keys()))
 
     assert cbrkit.eval.compute(QRELS, RUN, [found], aggregation=sum) == {found: 5.0}
+
+
+def test_cases_that_collide_as_text_are_refused() -> None:
+    qrels: dict[str, dict[int | str, int]] = {"q": {1: 1}}
+    run: dict[str, dict[int | str, float]] = {"q": {1: 0.5, "1": 0.4}}
+
+    with pytest.raises(ValueError, match="differ as text"):
+        _ = cbrkit.eval.compute(qrels, run)
+
+
+def test_qrels_refuse_an_unknown_round_mode_upfront() -> None:
+    with pytest.raises(ValueError, match="rounding mode"):
+        cbrkit.eval.similarities_to_qrels(
+            {"q": {}}, max_qrel=2, round_mode=json.loads('"up"')
+        )

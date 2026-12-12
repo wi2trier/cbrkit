@@ -1,32 +1,24 @@
 """Explanations of similarities for user interfaces."""
 
 from collections.abc import Callable, Mapping
-from typing import Any, Protocol, runtime_checkable
+from copy import replace
+from typing import Any
 
-from ..model.explanation import Explanation
 from ..model.similarity import AttributeValueSim
-from ..typing import AnySimFunc, Float
-from .aggregator import Aggregator
-from .pooling import Mean
+from ..typing import (
+    AggregatorFunc,
+    Explainable,
+    Explanation,
+    Float,
+    SimFunc,
+    WeightedAggregatorFunc,
+)
 
-__all__ = ["Explainable", "explain"]
-
-
-@runtime_checkable
-class Explainable[V](Protocol):
-    """A measure that breaks its similarities down for user interfaces, see `explain`.
-
-    `cbrkit.sim.AttributeValue`, `cbrkit.sim.Combine`, and the graph measures implement it,
-    and the wrappers such as `cbrkit.sim.Transpose` delegate to the measure they wrap.
-    """
-
-    def explain(self, case: V, query: V, similarity: Float, /) -> Explanation:
-        """Explains the similarity of the case to the query, a flat explanation if the measure did not compute it."""
-        ...
+__all__ = ["explain"]
 
 
 def explain[V](
-    case: V, query: V, similarity: Float, measure: AnySimFunc[V, Any] | None = None
+    case: V, query: V, similarity: Float, measure: SimFunc[V, Float] | None = None
 ) -> Explanation:
     """Explains the similarity of a case to a query by the measure that computed it.
 
@@ -49,7 +41,7 @@ def explain[V](
         ...     aggregator=Aggregator(weights={"b": 3}),
         ... )
         >>> case, query = {"a": 1, "b": 3}, {"a": 1, "b": 2}
-        >>> result = explain(case, query, measure([(case, query)])[0], measure)
+        >>> result = explain(case, query, measure(case, query), measure)
         >>> result.similarity, {name: item.contribution for name, item in result.attributes.items()}
         (0.25, {'a': 0.25, 'b': 0.0})
         >>> from cbrkit.model.graph import from_dict
@@ -63,7 +55,7 @@ def explain[V](
         ...     "edges": {"e1": {"source": "1", "target": "3"}},
         ... })
         >>> sim = LAP(node_measure=Equality(), node_matcher=lambda case, query: case == query)
-        >>> mapping = explain(graph, query, sim([(graph, query)])[0], sim).graph
+        >>> mapping = explain(graph, query, sim(graph, query), sim).graph
         >>> mapping.unmapped_nodes, mapping.node_coverage
         (['3'], 0.5)
     """
@@ -75,8 +67,8 @@ def explain[V](
 
 def explain_attributes(
     similarity: Float,
-    aggregator: Aggregator[str],
-    measures: Mapping[str, AnySimFunc[Any, Any]],
+    aggregator: AggregatorFunc[str],
+    measures: Mapping[str, SimFunc[Any, Float]],
     values: Callable[[str], tuple[Any, Any]],
 ) -> Explanation:
     """Breaks an attribute-value similarity down by its named local similarities.
@@ -90,20 +82,20 @@ def explain_attributes(
     if not isinstance(similarity, AttributeValueSim):
         return Explanation(similarity=float(similarity))
 
-    weights = {name: aggregator.weight(name) for name in similarity.similarities}
-    total = sum(weight for weight in weights.values() if weight > 0)
-    mean = isinstance(aggregator.pooling, Mean) and total > 0
+    weighted = isinstance(aggregator, WeightedAggregatorFunc)
+    contributions = (
+        aggregator.contributions(similarity.similarities) if weighted else {}
+    )
     attributes: dict[str, Explanation] = {}
 
     for name, local in similarity.similarities.items():
         case, query = values(name)
-        attributes[name] = explain(case, query, local, measures.get(name)).model_copy(
-            update={
-                "case": case,
-                "query": query,
-                "weight": weights[name],
-                "contribution": weights[name] * float(local) / total if mean else None,
-            }
+        attributes[name] = replace(
+            explain(case, query, local, measures.get(name)),
+            case=case,
+            query=query,
+            weight=aggregator.weight(name) if weighted else None,
+            contribution=contributions.get(name),
         )
 
     return Explanation(similarity=float(similarity), attributes=attributes)

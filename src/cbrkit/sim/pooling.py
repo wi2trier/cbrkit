@@ -9,8 +9,8 @@ and a numpy variant for whole matrices (`cbrkit.typing.ColumnPoolingFunc`).
 import math
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from dataclasses import dataclass
+from typing import Annotated, override
 
 import numpy as np
 import numpy.typing as npt
@@ -47,8 +47,6 @@ class Mean(ColumnPoolingFunc):
         (0.75, 0.625)
     """
 
-    kind: Literal["mean"] = field(default="mean", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
         return statistics.fmean(values)
@@ -73,8 +71,6 @@ class GeometricMean(ColumnPoolingFunc):
         >>> GeometricMean()([0.25, 1.0])
         0.5
     """
-
-    kind: Literal["geometric_mean"] = field(default="geometric_mean", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -108,8 +104,6 @@ class HarmonicMean(ColumnPoolingFunc):
         >>> HarmonicMean()([0.5, 1.0])
         0.666...
     """
-
-    kind: Literal["harmonic_mean"] = field(default="harmonic_mean", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -160,8 +154,6 @@ class Median(WeightedPoolingFunc):
         0.35
     """
 
-    kind: Literal["median"] = field(default="median", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
         return statistics.median(values)
@@ -180,8 +172,6 @@ class MedianLow(WeightedPoolingFunc):
         >>> MedianLow()([0.1, 0.5, 1.0, 0.2])
         0.2
     """
-
-    kind: Literal["median_low"] = field(default="median_low", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -202,8 +192,6 @@ class MedianHigh(WeightedPoolingFunc):
         0.5
     """
 
-    kind: Literal["median_high"] = field(default="median_high", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
         return statistics.median_high(values)
@@ -222,8 +210,6 @@ class Mode(WeightedPoolingFunc):
         >>> Mode()([0.5, 0.5, 1.0])
         0.5
     """
-
-    kind: Literal["mode"] = field(default="mode", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -244,24 +230,22 @@ class Mode(WeightedPoolingFunc):
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Min(ColumnPoolingFunc):
-    """The minimum, the weighted minimum of fuzzy logic if weighted.
+    """The minimum, the weighted minimum of fuzzy logic if weighted, NaN if a value is NaN.
 
     Examples:
         >>> Min()([0.5, 1.0]), Min().weighted([0.5, 1.0], [0.5, 1.5])
         (0.5, 0.666...)
     """
 
-    kind: Literal["min"] = field(default="min", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
-        return min(values)
+        return float(np.min(values))
 
     @override
     def weighted(self, values: Sequence[float], weights: Sequence[float]) -> float:
         top = max(weights)
 
-        return min(max(1 - w / top, v) for v, w in zip(values, weights, strict=True))
+        return float(np.min(np.maximum(1 - np.asarray(weights) / top, values)))
 
     @override
     def columns(
@@ -276,24 +260,22 @@ class Min(ColumnPoolingFunc):
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Max(ColumnPoolingFunc):
-    """The maximum, the weighted maximum of fuzzy logic if weighted.
+    """The maximum, the weighted maximum of fuzzy logic if weighted, NaN if a value is NaN.
 
     Examples:
         >>> Max()([0.5, 1.0]), Max().weighted([0.5, 1.0], [1.5, 0.5])
         (1.0, 0.5)
     """
 
-    kind: Literal["max"] = field(default="max", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
-        return max(values)
+        return float(np.max(values))
 
     @override
     def weighted(self, values: Sequence[float], weights: Sequence[float]) -> float:
         top = max(weights)
 
-        return max(min(w / top, v) for v, w in zip(values, weights, strict=True))
+        return float(np.max(np.minimum(np.asarray(weights) / top, values)))
 
     @override
     def columns(
@@ -315,8 +297,6 @@ class Sum(ColumnPoolingFunc):
         1.5
     """
 
-    kind: Literal["sum"] = field(default="sum", repr=False)
-
     @override
     def __call__(self, values: Sequence[float]) -> float:
         return math.fsum(values)
@@ -334,7 +314,7 @@ class Sum(ColumnPoolingFunc):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class KMin(PoolingFunc[float]):
+class KMin(PoolingFunc):
     """The k-th smallest value, or the largest one if there are fewer values.
 
     Args:
@@ -346,7 +326,6 @@ class KMin(PoolingFunc[float]):
     """
 
     k: Annotated[int, Field(ge=1)] = 1
-    kind: Literal["k_min"] = field(default="k_min", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -357,7 +336,7 @@ class KMin(PoolingFunc[float]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class KMax(PoolingFunc[float]):
+class KMax(PoolingFunc):
     """The k-th largest value, or the smallest one if there are fewer values.
 
     Args:
@@ -369,7 +348,6 @@ class KMax(PoolingFunc[float]):
     """
 
     k: Annotated[int, Field(ge=1)] = 1
-    kind: Literal["k_max"] = field(default="k_max", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:
@@ -380,7 +358,7 @@ class KMax(PoolingFunc[float]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Minkowski(PoolingFunc[float]):
+class Minkowski(PoolingFunc):
     """The Minkowski norm (p-norm) of the values, the Euclidean norm by default.
 
     Args:
@@ -392,7 +370,6 @@ class Minkowski(PoolingFunc[float]):
     """
 
     p: float = 2.0
-    kind: Literal["minkowski"] = field(default="minkowski", repr=False)
 
     @override
     def __call__(self, values: Sequence[float]) -> float:

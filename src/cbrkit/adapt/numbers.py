@@ -1,9 +1,9 @@
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from typing import Annotated, override
 
 from ..schema import serializable
 from ..sim.pooling import POOLINGS, Mean
-from ..typing import AdaptationFunc, PoolingFunc
+from ..typing import PairFunc, PoolingFunc
 
 type Number = float | int
 
@@ -14,7 +14,7 @@ __all__ = [
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Aggregate(AdaptationFunc[Number]):
+class Aggregate(PairFunc[Number, Number]):
     """Aggregate two numbers using a pooling function.
 
     Args:
@@ -31,10 +31,9 @@ class Aggregate(AdaptationFunc[Number]):
         20.0
     """
 
-    pooling: Annotated[PoolingFunc[float], POOLINGS] = field(default_factory=Mean)
+    pooling: Annotated[PoolingFunc, POOLINGS] = field(default_factory=Mean)
     case_factor: float = 1.0
     query_factor: float = 1.0
-    kind: Literal["aggregate"] = field(default="aggregate", repr=False)
 
     @override
     def __call__(self, case: Number, query: Number) -> float:

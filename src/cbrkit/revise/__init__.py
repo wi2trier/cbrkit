@@ -7,13 +7,13 @@ so it follows a reuser in `cbrkit.cycle` and precedes a `cbrkit.retain.Retainer`
 - `Reviser`: Assesses solutions with `measure` and repairs failing ones with `repair`.
 
 Example:
-    >>> from cbrkit.cycle import run_query
+    >>> from cbrkit.cycle import run_query_sync
     >>> from cbrkit.sim.generic import Equality
     >>> reviser = Reviser(measure=Equality())
-    >>> run_query({0: "a", 1: "b"}, "a", reviser).similarities
+    >>> run_query_sync({0: "a", 1: "b"}, "a", reviser).similarities
     {0: 1.0, 1: 0.0}
 """
 
-from .build import Reviser
+from ._reviser import Reviser
 
 __all__ = ["Reviser"]

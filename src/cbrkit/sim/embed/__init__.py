@@ -9,8 +9,9 @@ and `PydanticAI` reaches every remote provider that Pydantic AI supports, with t
 The embedders of queries and documents share the fields of `Asymmetric`, so a local and a remote one are exchangeable,
 and `for_queries` returns the embedder of queries of any of them.
 A specification names its embedders, which `cbrkit.spec.bind` binds, so it holds no provider settings.
-Embedding functions are asynchronous (`cbrkit.typing.EmbeddingFunc`), local models load their weights on the first call,
-and the synchronous `Embedding` measure waits for them with `cbrkit.helpers.wait`.
+Embedding functions (`cbrkit.typing.EmbeddingFunc`) are asynchronous,
+those of local models load their weights on the first call and encode in a worker thread,
+and the synchronous `Embedding` measure waits for any of them with `cbrkit.aio.run_sync`.
 
 Example:
     >>> from pathlib import Path
@@ -19,12 +20,12 @@ Example:
     ...     embedder=SentenceTransformers("all-MiniLM-L6-v2"),
     ...     store=SQLiteStore(Path("embeddings.sqlite3"), "all-MiniLM-L6-v2"),
     ... )
-    >>> measure = Embedding(embedder=Embedder("minilm", embedder), metric=Cosine())  # doctest: +SKIP
+    >>> measure = Embedding(embedder=Embedder("minilm", func=embedder), metric=Cosine())  # doctest: +SKIP
 """
 
 from typing import TYPE_CHECKING
 
-from ..._lazy import lazy_exports
+from ..._lazy import EXTRAS
 from .core import (
     Asymmetric,
     Concat,
@@ -75,4 +76,12 @@ __all__ = [
     "for_queries",
 ]
 
-lazy_exports(__name__)
+__getattr__ = EXTRAS.lazy(
+    __name__,
+    {
+        "BM25Encoder": ".providers.bm25",
+        "PydanticAI": ".providers.pydantic_ai",
+        "SentenceTransformers": ".providers.sentence_transformers",
+        "SparseEncoder": ".providers.sparse_encoder",
+    },
+)

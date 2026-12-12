@@ -1,14 +1,15 @@
 """Similarity measures for different data types with aggregation and utility functions.
 
 A similarity measure compares a case and a query, `sim = f(case, query)`,
-and a batch measure scores several pairs at once, `sims = f([(case1, query1), ...])`,
-see `cbrkit.helpers.batched`.
+and a batch measure also scores several pairs at once, `sims = f.batch([(case1, query1), ...])`,
+see `cbrkit.typing.BatchPairFunc` and `cbrkit.helpers.BatchFunc`.
 Built-in measures are frozen classes whose instances are configured similarity functions,
 and they serialize by their `kind` as members of the family `MEASURES`.
 A measure returns a float or a detailed value such as `cbrkit.model.AttributeValueSim`,
 `float(sim)` gives the score of both, comparisons use it, and results keep the details through JSON.
-The numeric, date, string and generic measures also score whole columns of pairs with numpy or rapidfuzz
-(`cbrkit.typing.ColumnSimFunc`), which `AttributeValue` and the retrievers use automatically.
+The numeric, date and generic measures and the string measures of rapidfuzz (Levenshtein, Indel, Jaro, Jaro-Winkler)
+also score whole columns of pairs with numpy or rapidfuzz (`cbrkit.typing.ColumnSimFunc`),
+which `AttributeValue` and the retrievers use automatically, unlike regex, glob, n-grams and word coverage.
 
 Submodules:
 - `cbrkit.sim.numbers`: Numeric similarity (linear, linear interval, exponential, sigmoid, threshold).
@@ -26,13 +27,12 @@ Top-Level Measures and Helpers:
 - `AttributeValue`: Applies a measure to every attribute of attribute-value data
   and aggregates the local similarities, nested for object-oriented cases.
 - `Aggregator`: Combines local similarities into a global one with a pooling function
-  and weights by key or position.
+  and weights by key or position, the reference `cbrkit.typing.AggregatorFunc`.
 - `explain`: Breaks a similarity down by attribute or graph mapping for user interfaces,
-  by the measure that computed it if that is `Explainable`.
+  by the measure that computed it if that is `cbrkit.typing.Explainable`.
 - `Combine`: Combines several named measures of the same values and aggregates their similarities.
 - `Cache`: Wraps a similarity function with a result cache in a store the caller owns.
-- `Transpose` / `transpose_value` / `transpose_singleton`: Transforms inputs before passing them
-  to a similarity function.
+- `Transpose`: Transforms inputs before passing them to a similarity function.
 - `AttributeTable`: Measure chosen by a shared attribute value or type of a pair.
 
 `Combine` and `AttributeTable` serialize by their kind,
@@ -40,8 +40,8 @@ while `Cache` and `Transpose` hold code or runtime state and are built in Python
 
 Custom measures are plain functions, such as one that rates partial matches of colors.
 To serialize a custom measure, for instance in a `cbrkit.spec` sidecar,
-write it as a `cbrkit.schema.serializable` frozen, keyword-only dataclass with a `kind` field
-and a Google-style docstring, which gives its JSON Schema,
+write it as a `cbrkit.schema.serializable` frozen, keyword-only dataclass with a Google-style docstring,
+which gives its JSON Schema and whose class name gives its kind, see `cbrkit.schema.kind_of`,
 and extend the model that holds it, such as `cbrkit.spec.Config`, with `cbrkit.schema.extend`.
 
 Example:
@@ -57,14 +57,14 @@ Example:
     ... )
     >>> case = {"price": 20000, "color": "light blue", "maker": {"name": "Audi", "country": "DE"}}
     >>> query = {"price": 30000, "color": "blue", "maker": {"name": "Audi", "country": "DE"}}
-    >>> round(similarity([(case, query)])[0].value, 3)
+    >>> round(similarity(case, query).value, 3)
     0.825
 """
 
-from typing import Annotated, TypeVar
+from typing import Annotated
 
-from ..schema import Family
-from ..typing import AnySimFunc, Float
+from ..schema import Family, S, V
+from ..typing import SimFunc
 from . import (
     collections,
     dates,
@@ -77,7 +77,7 @@ from . import (
     strings,
     taxonomy,
 )
-from ._explain import Explainable, explain
+from ._explain import explain
 from .aggregator import Aggregator
 from .attribute_value import AttributeValue
 from .wrappers import (
@@ -85,8 +85,6 @@ from .wrappers import (
     Cache,
     Combine,
     Transpose,
-    transpose_singleton,
-    transpose_value,
 )
 
 MEASURES = Family(
@@ -140,12 +138,9 @@ MEASURES = Family(
 )
 """The built-in similarity measures, which serialize by their kind, for instance in `cbrkit.spec`."""
 
-# classic generic aliases, since pydantic would name a `type` alias by its type arguments in JSON Schemas
-_V = TypeVar("_V")
-_S = TypeVar("_S", bound=Float, default=float)
-
-Measure = Annotated[AnySimFunc[_V, _S], MEASURES]
-"""A similarity or batch similarity function that serializes by kind as one of `MEASURES`, for the fields of classes above `cbrkit.sim`."""
+# a classic generic alias, since pydantic would name a `type` alias by its type arguments in JSON Schemas
+Measure = Annotated[SimFunc[V, S], MEASURES]
+"""A similarity function that serializes by kind as one of `MEASURES`, for the fields of classes above `cbrkit.sim`."""
 
 __all__ = [
     "MEASURES",
@@ -154,7 +149,6 @@ __all__ = [
     "AttributeValue",
     "Cache",
     "Combine",
-    "Explainable",
     "Measure",
     "Transpose",
     "collections",
@@ -168,6 +162,4 @@ __all__ = [
     "pooling",
     "strings",
     "taxonomy",
-    "transpose_singleton",
-    "transpose_value",
 ]

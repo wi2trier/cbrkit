@@ -1,8 +1,8 @@
 import fnmatch
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, ClassVar, Literal, override
+from dataclasses import dataclass
+from typing import Annotated, ClassVar, override
 
 import numpy as np
 from pydantic import Field
@@ -10,7 +10,7 @@ from rapidfuzz import distance, process
 
 from .._util import fold
 from ..schema import PythonOnly, Unit, serializable
-from ..typing import ColumnSimFunc, NumpyArray, SimFunc
+from ..typing import ColumnSimFunc, NumpyArray, PairFunc
 
 __all__ = [
     "Glob",
@@ -26,7 +26,7 @@ __all__ = [
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Regex(SimFunc[str, float]):
+class Regex(PairFunc[str, float]):
     """Compares a case x to a query y, written as a regular expression. If the case matches the query, the similarity is 1.0, otherwise 0.0.
 
     Args:
@@ -41,7 +41,6 @@ class Regex(SimFunc[str, float]):
     """
 
     case_sensitive: bool = True
-    kind: Literal["regex"] = field(default="regex", repr=False)
 
     @override
     def __call__(self, case: str, query: str) -> float:
@@ -52,7 +51,7 @@ class Regex(SimFunc[str, float]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Glob(SimFunc[str, float]):
+class Glob(PairFunc[str, float]):
     """Compares a case x to a query y, written as a glob pattern, which can contain wildcards. If the case matches the query, the similarity is 1.0, otherwise 0.0.
 
     Args:
@@ -67,14 +66,12 @@ class Glob(SimFunc[str, float]):
     """
 
     case_sensitive: bool = True
-    kind: Literal["glob"] = field(default="glob", repr=False)
 
     @override
     def __call__(self, case: str, query: str) -> float:
-        comparison_func = (
-            fnmatch.fnmatchcase if self.case_sensitive else fnmatch.fnmatch
-        )
-        return 1.0 if comparison_func(case, query) else 0.0
+        case, query = fold(case, self.case_sensitive), fold(query, self.case_sensitive)
+
+        return 1.0 if fnmatch.fnmatchcase(case, query) else 0.0
 
 
 class _RapidFuzz(ColumnSimFunc[str]):
@@ -130,7 +127,6 @@ class Levenshtein(_RapidFuzz):
 
     score_cutoff: Unit | None = None
     case_sensitive: bool = True
-    kind: Literal["levenshtein"] = field(default="levenshtein", repr=False)
 
     _scorer = staticmethod(distance.Levenshtein.normalized_similarity)
 
@@ -155,7 +151,6 @@ class Indel(_RapidFuzz):
 
     score_cutoff: Unit | None = None
     case_sensitive: bool = True
-    kind: Literal["indel"] = field(default="indel", repr=False)
 
     _scorer = staticmethod(distance.Indel.normalized_similarity)
 
@@ -180,7 +175,6 @@ class Jaro(_RapidFuzz):
 
     score_cutoff: Unit | None = None
     case_sensitive: bool = True
-    kind: Literal["jaro"] = field(default="jaro", repr=False)
 
     _scorer = staticmethod(distance.Jaro.similarity)
 
@@ -207,7 +201,6 @@ class JaroWinkler(_RapidFuzz):
     score_cutoff: Unit | None = None
     prefix_weight: Annotated[float, Field(ge=0, le=0.25)] = 0.1
     case_sensitive: bool = True
-    kind: Literal["jaro_winkler"] = field(default="jaro_winkler", repr=False)
 
     _scorer = staticmethod(distance.JaroWinkler.similarity)
 
@@ -222,7 +215,7 @@ def _ngrams(items: Sequence[str], n: int) -> set[tuple[str, ...]]:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Ngram(SimFunc[str, float]):
+class Ngram(PairFunc[str, float]):
     """N-gram similarity function to compute [similarity](https://procake.pages.gitlab.rlp.net/procake-wiki/sim/strings/#n-gram) between two strings.
 
     Args:
@@ -240,7 +233,6 @@ class Ngram(SimFunc[str, float]):
     n: Annotated[int, Field(ge=1)]
     case_sensitive: bool = True
     tokenizer: PythonOnly[Callable[[str], Sequence[str]] | None] = None
-    kind: Literal["ngram"] = field(default="ngram", repr=False)
 
     @override
     def __call__(self, case: str, query: str) -> float:
@@ -264,7 +256,7 @@ _WORDS = re.compile(r"\w+")
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class WordCoverage(SimFunc[str, float]):
+class WordCoverage(PairFunc[str, float]):
     """Share of the distinct words of the query that the case contains, such as for searching texts by keywords.
 
     It is asymmetric: a long case that contains every word of a short query is fully similar to it.
@@ -281,7 +273,6 @@ class WordCoverage(SimFunc[str, float]):
     """
 
     case_sensitive: bool = True
-    kind: Literal["word_coverage"] = field(default="word_coverage", repr=False)
 
     @override
     def __call__(self, case: str, query: str) -> float:

@@ -9,7 +9,7 @@ so they serialize by their `kind` like the similarity measures, for instance in 
 Submodules:
 - `cbrkit.adapt.numbers`: Numeric adaptation (e.g., `Aggregate` with pooling).
 - `cbrkit.adapt.strings`: String adaptation (e.g., `RegexAdaptation` replacement).
-- `cbrkit.adapt.generic`: Generic adaptation functions (`Null`, `Union`, and `Pipe` for chaining).
+- `cbrkit.adapt.generic`: Generic adaptation functions (`Null`, `Merge`, and `Pipe` for chaining).
 - `cbrkit.adapt.llm`: Adaptation by a language model of the host (`Rewrite`).
 
 Top-Level Adaptations:
@@ -26,10 +26,10 @@ Example:
     ... )
 """
 
-from typing import Annotated, TypeVar
+from typing import Annotated
 
-from ..schema import Family
-from ..typing import AnyAdaptationFunc
+from ..schema import Family, V
+from ..typing import AdaptationFunc
 from . import generic, llm, numbers, strings
 from .attribute_value import AttributeValueAdaptation
 
@@ -39,7 +39,7 @@ ADAPTATIONS = Family(
         AttributeValueAdaptation,
         generic.Null,
         generic.Pipe,
-        generic.Union,
+        generic.Merge,
         llm.Rewrite,
         numbers.Aggregate,
         strings.RegexAdaptation,
@@ -47,11 +47,9 @@ ADAPTATIONS = Family(
 )
 """The built-in adaptations, which serialize by their kind, for instance in `cbrkit.spec`."""
 
-# classic generic aliases, since pydantic would name a `type` alias by its type arguments in JSON Schemas
-_V = TypeVar("_V")
-
-Adaptation = Annotated[AnyAdaptationFunc[_V], ADAPTATIONS]
-"""An adaptation or batch adaptation function that serializes by kind as one of `ADAPTATIONS`, for the fields of classes above `cbrkit.adapt`."""
+# a classic generic alias, since pydantic would name a `type` alias by its type arguments in JSON Schemas
+Adaptation = Annotated[AdaptationFunc[V], ADAPTATIONS]
+"""An adaptation function that serializes by kind as one of `ADAPTATIONS`, for the fields of classes above `cbrkit.adapt`."""
 
 __all__ = [
     "ADAPTATIONS",

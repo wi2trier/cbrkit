@@ -1,9 +1,10 @@
 """Reranking of retrieved cases by rerank models.
 
 `Rerank` rescores an already-retrieved candidate set with a rerank model (`cbrkit.typing.RerankFunc`),
-so it is chained after a retriever, for instance `cbrkit.cycle.run_query_async(None, query, base, Rerank(model=...))`.
-It is an asynchronous function of the cycle, which `cbrkit.cycle.run_async` awaits.
-`HTTP` takes the HTTP client of the host, and `CrossEncoder` loads its weights on the first call.
+so it is chained after a retriever, for instance `cbrkit.cycle.run_query(None, query, base, Rerank(model=...))`.
+It is an asynchronous function of the cycle, which `cbrkit.cycle.run` awaits.
+`HTTP` takes the HTTP client of the host,
+`CrossEncoder` loads its weights on the first call and scores in a worker thread.
 Pick the model by deployment:
 `CrossEncoder` (local sentence-transformers cross-encoder)
 or `HTTP` (generic HTTP `/rerank` endpoint, e.g. vLLM, or a hosted rerank API).
@@ -11,7 +12,7 @@ or `HTTP` (generic HTTP `/rerank` endpoint, e.g. vLLM, or a hosted rerank API).
 
 from typing import TYPE_CHECKING
 
-from ..._lazy import lazy_exports
+from ..._lazy import EXTRAS
 from ._common import Rerank
 
 if TYPE_CHECKING:
@@ -24,4 +25,10 @@ __all__ = [
     "Rerank",
 ]
 
-lazy_exports(__name__)
+__getattr__ = EXTRAS.lazy(
+    __name__,
+    {
+        "CrossEncoder": "._cross_encoder",
+        "HTTP": "._http",
+    },
+)

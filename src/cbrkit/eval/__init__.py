@@ -32,25 +32,21 @@ Example:
     1.0
 """
 
-from .common import (
-    DEFAULT_METRICS,
-    Metric,
-    MetricName,
-    ScoreMetricFunc,
-    compute,
-    compute_score_metrics,
-    generate_metrics,
-    similarities_to_qrels,
-)
+from ._compute import compute, compute_score_metrics
+from ._metrics import DEFAULT_METRICS, Metric, MetricName, generate_metrics
+from ._qrels import similarities_to_qrels
+from ._query_metrics import concordances
+from ._types import QueryCaseMatrix
 from .retrieval import evaluate, to_qrels
 
 __all__ = [
     "DEFAULT_METRICS",
     "Metric",
     "MetricName",
-    "ScoreMetricFunc",
+    "QueryCaseMatrix",
     "compute",
     "compute_score_metrics",
+    "concordances",
     "evaluate",
     "generate_metrics",
     "similarities_to_qrels",

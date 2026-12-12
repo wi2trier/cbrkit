@@ -1,13 +1,13 @@
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Literal, override
+from dataclasses import dataclass
+from typing import override
 
 import scipy
 
 from ...model.similarity import SequenceSim
 from ...schema import serializable
-from ...typing import Float, SimFunc
+from ...typing import Float, PairFunc
 from .._nested import NestedMeasure
 from ._common import empty_mapping, similarity_matrix
 
@@ -19,7 +19,7 @@ __all__ = [
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class IsolatedMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, S]]):
+class IsolatedMapping[V, S: Float](PairFunc[Sequence[V], SequenceSim[V, S]]):
     """Maps every query element to its most similar case element and averages their similarities.
 
     Case elements may be the best match of several query elements.
@@ -39,7 +39,6 @@ class IsolatedMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, S]]):
     """
 
     element_measure: NestedMeasure[V, S]
-    kind: Literal["isolated_mapping"] = field(default="isolated_mapping", repr=False)
 
     @override
     def __call__(self, case: Sequence[V], query: Sequence[V]) -> SequenceSim[V, S]:
@@ -62,7 +61,7 @@ class IsolatedMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, S]]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class OptimalMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, float | S]]):
+class OptimalMapping[V, S: Float](PairFunc[Sequence[V], SequenceSim[V, float | S]]):
     """
     Computes the best possible mapping of the query items onto the case items.
 
@@ -88,7 +87,6 @@ class OptimalMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, float | S]
     """
 
     element_measure: NestedMeasure[V, S]
-    kind: Literal["optimal_mapping"] = field(default="optimal_mapping", repr=False)
 
     @override
     def __call__(

@@ -9,16 +9,16 @@ Building Reusers:
   An adaptation of the whole casebase is a custom `cbrkit.typing.CbrFunc`.
 
 Example:
-    >>> from cbrkit.cycle import run_query
+    >>> from cbrkit.cycle import run_query_sync
     >>> from cbrkit.sim.generic import Equality
     >>> reuser = Reuser(
     ...     adaptation=lambda case, query: query,
     ...     measure=Equality(),
     ... )
-    >>> run_query({"a": "hello"}, "world", reuser).casebase
+    >>> run_query_sync({"a": "hello"}, "world", reuser).casebase
     {'a': 'world'}
 """
 
-from .build import Reuser
+from ._reuser import Reuser
 
 __all__ = ["Reuser"]

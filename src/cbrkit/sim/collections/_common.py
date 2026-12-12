@@ -5,7 +5,7 @@ import numpy as np
 
 from ...helpers import batchify
 from ...model.similarity import SequenceSim
-from ...typing import AnySimFunc, Float, NumpyArray
+from ...typing import Float, NumpyArray, PairFunc
 
 __all__ = ["Matrix", "empty_mapping", "similarity_matrix"]
 
@@ -29,7 +29,7 @@ class Matrix[S: Float]:
 
 
 def similarity_matrix[V, S: Float](
-    measure: AnySimFunc[V, S], case: Iterable[V], query: Iterable[V]
+    measure: PairFunc[V, S], case: Iterable[V], query: Iterable[V]
 ) -> Matrix[S]:
     """Similarities of all element pairs, computed in one batch with the case element first."""
     cases, queries = list(case), list(query)

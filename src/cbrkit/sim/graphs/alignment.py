@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from typing import Annotated, override
 
 from pydantic import Field
 
@@ -58,12 +58,6 @@ class BaseAlignmentSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], A
     graph similarity functions.
     """
 
-    _aligner: Aligner[K] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        super(BaseAlignmentSimFunc, self).__post_init__()
-        object.__setattr__(self, "_aligner", self.aligner(_node_similarity))
-
     @abstractmethod
     def aligner(self, element_measure: SimFunc[AlignedNode[K], float]) -> Aligner[K]:
         """The sequence measure that aligns the nodes by the given node similarity."""
@@ -107,7 +101,7 @@ class BaseAlignmentSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], A
         sequence_x, _ = to_sequence(case)
         sequence_y, _ = to_sequence(query)
         alignment = (
-            self._aligner(
+            self.aligner(_node_similarity)(
                 [AlignedNode(node.key, sims.nodes) for node in sequence_x],
                 [AlignedNode(node.key, sims.nodes) for node in sequence_y],
             ).mapping
@@ -144,14 +138,14 @@ class GraphDTW[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G]):
         >>> graph_x = from_dict(data_x)
         >>> graph_y = from_dict(data_y)
         >>> sim = GraphDTW(node_measure=node_measure)
-        >>> sim([(graph_x, graph_x)])[0]
+        >>> sim(graph_x, graph_x)
         GraphSim(value=1.0,
             similarities=frozendict({'1': 1.0, '2': 1.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
             edge_similarities=frozendict({'e1': 1.0}),
             edge_mapping=frozendict({'e1': 'e1'}),
             exact=False)
-        >>> sim([(graph_x, graph_y)])[0]
+        >>> sim(graph_x, graph_y)
         GraphSim(value=0.5,
             similarities=frozendict({'1': 1.0, '2': 0.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
@@ -159,8 +153,6 @@ class GraphDTW[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G]):
             edge_mapping=frozendict({'e1': 'e1'}),
             exact=False)
     """
-
-    kind: Literal["graph_dtw"] = field(default="graph_dtw", repr=False)
 
     @override
     def aligner(self, element_measure: SimFunc[AlignedNode[K], float]) -> Aligner[K]:
@@ -197,14 +189,14 @@ class GraphTWED[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G]):
         >>> graph_x = from_dict(data_x)
         >>> graph_y = from_dict(data_y)
         >>> sim = GraphTWED(node_measure=node_measure)
-        >>> sim([(graph_x, graph_x)])[0]
+        >>> sim(graph_x, graph_x)
         GraphSim(value=1.0,
             similarities=frozendict({'1': 1.0, '2': 1.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
             edge_similarities=frozendict({'e1': 1.0}),
             edge_mapping=frozendict({'e1': 'e1'}),
             exact=False)
-        >>> sim([(graph_x, graph_y)])[0]
+        >>> sim(graph_x, graph_y)
         GraphSim(value=0.5,
             similarities=frozendict({'1': 1.0, '2': 0.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
@@ -215,7 +207,6 @@ class GraphTWED[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G]):
 
     stiffness: Annotated[float, Field(ge=0)] = 0.001
     penalty: Annotated[float, Field(ge=0)] = 1.0
-    kind: Literal["graph_twed"] = field(default="graph_twed", repr=False)
 
     @override
     def aligner(self, element_measure: SimFunc[AlignedNode[K], float]) -> Aligner[K]:
@@ -256,14 +247,14 @@ class GraphSmithWaterman[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G])
         >>> graph_x = from_dict(data_x)
         >>> graph_y = from_dict(data_y)
         >>> sim = GraphSmithWaterman(node_measure=node_measure)
-        >>> sim([(graph_x, graph_x)])[0]
+        >>> sim(graph_x, graph_x)
         GraphSim(value=1.0,
             similarities=frozendict({'1': 1.0, '2': 1.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
             edge_similarities=frozendict({'e1': 1.0}),
             edge_mapping=frozendict({'e1': 'e1'}),
             exact=False)
-        >>> sim([(graph_x, graph_y)])[0]
+        >>> sim(graph_x, graph_y)
         GraphSim(value=0.5,
             similarities=frozendict({'1': 1.0, '2': 0.0}),
             mapping=frozendict({'1': '1', '2': '2'}),
@@ -274,9 +265,6 @@ class GraphSmithWaterman[K: Hashable, N, E, G](BaseAlignmentSimFunc[K, N, E, G])
 
     deletion_penalty: float = -1.0
     insertion_penalty: float = -1.0
-    kind: Literal["graph_smith_waterman"] = field(
-        default="graph_smith_waterman", repr=False
-    )
 
     @override
     def aligner(self, element_measure: SimFunc[AlignedNode[K], float]) -> Aligner[K]:

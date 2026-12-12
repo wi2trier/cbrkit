@@ -1,7 +1,7 @@
 import itertools
 from collections.abc import Hashable, Sequence
-from dataclasses import dataclass, field
-from typing import Literal, override
+from dataclasses import dataclass
+from typing import override
 
 from ...helpers import frozendict
 from ...model.graph import (
@@ -19,8 +19,6 @@ __all__ = ["BruteForce"]
 class BruteForce[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G]):
     """Computes the similarity between two graphs by exhaustively computing all possible mappings
     and selecting the one with the highest similarity score."""
-
-    kind: Literal["brute_force"] = field(default="brute_force", repr=False)
 
     def expand(
         self,

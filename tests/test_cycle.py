@@ -1,8 +1,11 @@
 """Integration tests for cbrkit pipelines and CBR cycles."""
 
 import asyncio
-from dataclasses import dataclass, field
-from typing import Literal
+import json
+from dataclasses import dataclass, replace
+
+import pytest
+from pydantic import TypeAdapter
 
 import cbrkit
 
@@ -58,7 +61,7 @@ def test_simple(cars_csv_casebase, car_query):
         ),
     )
 
-    result = cbrkit.cycle.run(casebase, {"q": car_query}, retriever, reuser)
+    result = cbrkit.cycle.run_sync(casebase, {"q": car_query}, retriever, reuser)
     retrieval, reuse = (step["q"] for step in result.steps)
 
     assert len(retrieval.casebase) == len(reuse.casebase) == 5
@@ -83,7 +86,7 @@ def test_multi_query_retrieval(cars_csv_casebase):
         limit=5,
     )
 
-    result = cbrkit.cycle.run(casebase, queries, retriever)
+    result = cbrkit.cycle.run_sync(casebase, queries, retriever)
 
     # Both query results should exist
     assert set(result) == set(query_keys)
@@ -125,7 +128,7 @@ def test_multi_step_retrieval(cars_csv_casebase, car_query):
         limit=5,
     )
 
-    result = cbrkit.cycle.run(
+    result = cbrkit.cycle.run_sync(
         casebase, {"q": car_query}, coarse_retriever, fine_retriever
     )
 
@@ -150,7 +153,7 @@ def test_reuse_retrieved_cases(cars_csv_casebase, car_query):
         limit=5,
     )
 
-    retrieval_result = cbrkit.cycle.run_query(casebase, car_query, retriever)
+    retrieval_result = cbrkit.cycle.run_query_sync(casebase, car_query, retriever)
     assert len(retrieval_result.casebase) == 5
 
     reuser = cbrkit.reuse.Reuser(
@@ -171,7 +174,7 @@ def test_reuse_retrieved_cases(cars_csv_casebase, car_query):
         ),
     )
 
-    reuse_result = cbrkit.cycle.run_query(
+    reuse_result = cbrkit.cycle.run_query_sync(
         retrieval_result.casebase, retrieval_result.query, reuser
     )
 
@@ -200,23 +203,29 @@ def test_full_cycle_all_phases(medium_casebase, simple_query, sim_func_simple):
 
     reviser = cbrkit.revise.Reviser(measure=sim_func_simple)
 
-    storage = cbrkit.indexable.InMemory(casebase)
-    retainer = cbrkit.retain.Retainer(storage=storage, measure=sim_func_simple)
+    storage = cbrkit.indexable.InMemory(casebase, key_type=int)
+    retainer = cbrkit.retain.Retainer(measure=sim_func_simple)
 
-    result = cbrkit.cycle.run(
+    result = cbrkit.cycle.run_sync(
         storage,
         {"q": simple_query},
         retriever,
         reuser,
         reviser,
-        retainer,
+    )
+    changes = asyncio.run(
+        cbrkit.model.replan(
+            retainer.plan,
+            storage,
+            [cbrkit.typing.Batch(result["q"].casebase, result["q"].query)],
+        )
     )
 
-    # The four phases of the cycle produced non-empty casebases, and retain stored the solutions
-    assert len(result.steps) == 4
+    # The phases of the cycle produced non-empty casebases, and retain stored the solutions
+    assert len(result.steps) == 3
     assert all(step["q"].casebase for step in result.steps)
     assert result.duration > 0
-    assert [change.op for change in result.changes.items] == ["add", "add"]
+    assert [change.op for change in changes.items] == ["add", "add"]
     assert len(asyncio.run(storage.get_index())) == len(casebase) + 2
 
 
@@ -238,7 +247,7 @@ def test_eval_retrieval_integration(cars_csv_casebase):
         limit=10,
     )
 
-    result = cbrkit.cycle.run(casebase, queries, retriever)
+    result = cbrkit.cycle.run_sync(casebase, queries, retriever)
 
     # Generate qrels from the result itself (self-evaluation)
     qrels = cbrkit.eval.to_qrels(result, max_qrel=5)
@@ -256,7 +265,7 @@ def test_eval_retrieval_integration(cars_csv_casebase):
 
 
 def test_retrieve_combine_weighted(cars_csv_casebase, car_query):
-    """Test cbrkit.retrieve.combine with two different similarity functions."""
+    """Test cbrkit.retrieve.Blend with two different similarity functions."""
     casebase = cars_csv_casebase
 
     retriever_price = cbrkit.retrieve.Retriever(
@@ -277,12 +286,12 @@ def test_retrieve_combine_weighted(cars_csv_casebase, car_query):
         limit=20,
     )
 
-    combined = cbrkit.retrieve.Combine(
+    combined = cbrkit.retrieve.Blend(
         retrievers=[retriever_price, retriever_year],
         aggregator=cbrkit.sim.Aggregator(weights={0: 2, 1: 1}),
     )
 
-    result = cbrkit.cycle.run_query(casebase, car_query, combined)
+    result = cbrkit.cycle.run_query_sync(casebase, car_query, combined)
 
     # A default similarity keeps the cases from both retrievers
     assert len(result.casebase) > 0
@@ -297,20 +306,86 @@ def test_metadata_follows_the_families_in_scope() -> None:
     class Prefix:
         """Whether the case starts with the query."""
 
-        kind: Literal["prefix"] = field(default="prefix", repr=False)
-
         def __call__(self, x: str, y: str) -> float:
             return float(x.startswith(y))
 
     retriever = cbrkit.retrieve.Retriever(measure=Prefix())
     serialized = {
+        "kind": "retriever",
         "limit": None,
         "min_similarity": None,
         "normalize_scores": False,
         "measure": {"kind": "prefix"},
     }
 
-    assert cbrkit.cycle.get_metadata(retriever) != serialized
+    assert cbrkit.schema.get_metadata(retriever) != serialized
 
     with cbrkit.schema.using(cbrkit.schema.Family("measure", (Prefix,))):
-        assert cbrkit.cycle.get_metadata(retriever) == serialized
+        assert cbrkit.schema.get_metadata(retriever) == serialized
+
+
+def test_a_result_needs_a_step() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        cbrkit.model.Result(steps=(), duration=0.0)
+
+
+def test_cycle_refuses_what_it_cannot_run() -> None:
+    retriever = cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality())
+
+    with pytest.raises(TypeError, match="not a function"):
+        cbrkit.cycle.run_query_sync({"a": 1}, 1, json.loads('"retain"'))
+
+    async def inside() -> None:
+        with pytest.raises(RuntimeError, match="Already running"):
+            cbrkit.cycle.run_query_sync({"a": 1}, 1, retriever)
+
+    asyncio.run(inside())
+
+
+def test_query_result_follows_its_similarities() -> None:
+    result = cbrkit.model.QueryResult(
+        query=1, casebase={"a": 1, "b": 2}, similarities={"a": 0.1, "b": 0.9}
+    )
+    copied = replace(result, similarities={"a": 0.9, "b": 0.1})
+    adapter = TypeAdapter(type(result))
+
+    assert result.ranking == ("b", "a") and copied.ranking == ("a", "b")
+    assert [hit.key for hit in copied.hits(1)] == ["a"]
+    assert adapter.validate_json(adapter.dump_json(result)) == result
+
+    with pytest.raises(ValueError, match="not kept"):
+        cbrkit.model.QueryResult(
+            query=1, casebase={"a": 1}, similarities={"a": 1.0, "b": 0.0}
+        )
+
+    with pytest.raises(ValueError, match="Unexpected keyword"):
+        adapter.validate_python(
+            {"query": 1, "casebase": {}, "similarities": {}, "limit": 1}
+        )
+
+
+def test_changes_round_trip_and_apply_once() -> None:
+    changes = cbrkit.model.Changes[int, str](
+        items=(cbrkit.typing.Add(value="c", reason="new", related=(1,)),)
+    )
+    storage = cbrkit.indexable.InMemory({0: "a"}, key_type=int)
+    applied = asyncio.run(cbrkit.model.apply(storage, changes, None))
+
+    assert type(applied).model_validate_json(applied.model_dump_json()) == applied
+
+    with pytest.raises(ValueError, match="applied already"):
+        asyncio.run(cbrkit.model.apply(storage, applied, None))
+
+
+def test_run_refuses_a_non_function_before_any_function_runs():
+    calls = []
+
+    async def retriever(batches):
+        calls.append(batches)
+
+        return []
+
+    with pytest.raises(TypeError, match="not a function"):
+        cbrkit.cycle.run_query_sync({0: "a"}, "a", retriever, json.loads('"retain"'))
+
+    assert calls == []

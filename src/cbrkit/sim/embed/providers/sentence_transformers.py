@@ -1,15 +1,15 @@
 """sentence-transformers dense embedding provider."""
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, cast, override
+from typing import Literal, override
 
+import anyio.to_thread
 from sentence_transformers import SentenceTransformer
 
-from ...._util import encode
 from ....typing import EmbeddingFunc, NumpyArray
 from ..core import Asymmetric
+from ..models import encode
 
 
 @dataclass(slots=True, frozen=True)
@@ -17,8 +17,7 @@ class SentenceTransformers(Asymmetric, EmbeddingFunc[str, NumpyArray]):
     """Semantic similarity using [sentence-transformers](https://www.sbert.net/)
 
     The weights of a model given by name are loaded on the first call,
-    once per process for every instance on the same device until `cbrkit.helpers.release`, so its `queries` share them,
-    and the texts are encoded in a worker thread.
+    once per process for every instance on the same device until `cbrkit.sim.embed.models.release`, so its `queries` share them.
     Queries and documents are encoded with the prompts of the model, or with the prefixes of `Asymmetric` if set.
 
     Args:
@@ -45,13 +44,15 @@ class SentenceTransformers(Asymmetric, EmbeddingFunc[str, NumpyArray]):
         if not values:
             return []
 
-        vecs = await asyncio.to_thread(
-            encode,
+        return await anyio.to_thread.run_sync(self._encode, values)
+
+    def _encode(self, values: Sequence[str]) -> Sequence[NumpyArray]:
+        vecs = encode(
             SentenceTransformer,
             self.model,
             self.device,
             self.input_type,
-            cast(list[str], values),
+            list(values),
             prompt=self.prefix or None,
             convert_to_numpy=True,
             batch_size=self.batch_size,

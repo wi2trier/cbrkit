@@ -2,19 +2,19 @@
 
 A taxonomy is a tree of categories whose nodes have the attributes `name`, `weight`, and `children`
 (see `SerializedTaxonomyNode`), and a node without weight or children may be given by its name only.
-`load` reads a taxonomy from a json or yaml file, which is also the place to change it.
+`load` reads a taxonomy from a json, yaml or toml file, which is also the place to change it.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Protocol, assert_never, override
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..helpers import frozendict
 from ..io import load as load_file
-from ..schema import Family, Unit, serializable
-from ..typing import FilePath, SimFunc
+from ..schema import Derived, Family, Unit, derive, serializable
+from ..typing import FilePath, PairFunc
 
 __all__ = [
     "Levels",
@@ -40,13 +40,15 @@ class SerializedTaxonomyNode(BaseModel):
         children: The child nodes, each given by a node or its name.
     """
 
+    model_config = ConfigDict(frozen=True)
+
     name: str
     weight: float = 1.0
-    children: list[SerializedTaxonomyNode | str] = Field(default_factory=list)
+    children: Sequence[SerializedTaxonomyNode | str] = Field(default_factory=list)
 
 
 def load(path: FilePath) -> SerializedTaxonomyNode:
-    """Loads a taxonomy from a json or yaml file.
+    """Loads a taxonomy from a json, yaml or toml file.
 
     Args:
         path: Path of the file.
@@ -91,7 +93,7 @@ class TaxonomyTree:
     max_depth: int
 
     @classmethod
-    def parse(cls, data: SerializedTaxonomyNode | str) -> TaxonomyTree:
+    def parse(cls, data: SerializedTaxonomyNode) -> TaxonomyTree:
         """Parses a serialized taxonomy.
 
         Raises:
@@ -123,7 +125,7 @@ class TaxonomyTree:
             nodes[node.name] = node
             pending.extend((child, node) for child in item.children)
 
-        root = nodes[data if isinstance(data, str) else data.name]
+        root = nodes[data.name]
 
         return cls(root, frozendict(nodes), max(node.depth for node in nodes.values()))
 
@@ -164,8 +166,6 @@ class WuPalmer(TaxonomySimFunc):
         0.0
     """
 
-    kind: Literal["wu_palmer"] = field(default="wu_palmer", repr=False)
-
     @override
     def __call__(self, case: str, query: str, taxonomy: TaxonomyTree) -> float:
         node1 = taxonomy.nodes[case]
@@ -204,7 +204,6 @@ class Weights(TaxonomySimFunc):
 
     source: Literal["auto", "user"]
     strategy: TaxonomyStrategy
-    kind: Literal["weights"] = field(default="weights", repr=False)
 
     @override
     def __call__(self, case: str, query: str, taxonomy: TaxonomyTree) -> float:
@@ -254,7 +253,6 @@ class Levels(TaxonomySimFunc):
     """
 
     strategy: TaxonomyStrategy
-    kind: Literal["levels"] = field(default="levels", repr=False)
 
     @override
     def __call__(self, case: str, query: str, taxonomy: TaxonomyTree) -> float:
@@ -296,7 +294,6 @@ class Paths(TaxonomySimFunc):
 
     weight_up: float = 1.0
     weight_down: float = 1.0
-    kind: Literal["paths"] = field(default="paths", repr=False)
 
     @override
     def __call__(self, case: str, query: str, taxonomy: TaxonomyTree) -> float:
@@ -326,7 +323,7 @@ TAXONOMY_FUNCS = Family(
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Taxonomy(SimFunc[str, float]):
+class Taxonomy(PairFunc[str, float]):
     """Similarity of two values by their nodes in a taxonomy.
 
     Args:
@@ -341,13 +338,14 @@ class Taxonomy(SimFunc[str, float]):
     """
 
     taxonomy: SerializedTaxonomyNode
-    measure: Annotated[TaxonomySimFunc, TAXONOMY_FUNCS] = WuPalmer()
+    measure: Annotated[TaxonomySimFunc, TAXONOMY_FUNCS] = field(
+        default_factory=WuPalmer
+    )
     default: Unit | None = None
-    kind: Literal["taxonomy"] = field(default="taxonomy", repr=False)
-    _tree: TaxonomyTree = field(init=False, repr=False, compare=False)
+    _tree: Derived[TaxonomyTree] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_tree", TaxonomyTree.parse(self.taxonomy))
+        derive(self, _tree=TaxonomyTree.parse(self.taxonomy))
 
     @override
     def __call__(self, case: str, query: str) -> float:

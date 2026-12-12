@@ -2,11 +2,15 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import override
 
-from .._phase import Ranking, call_all
-from .._util import RRF_K, fuse_rankings
+from .._phase import Ranking, gather_all
+from .._shared.fusion import RRF_K
+from .._util import fuse_rankings
 from ..model import Hit
-from ..typing import AnyCbrFunc, AsyncCbrFunc, Batches, Float, Results
+from ..schema import serializable
+from ..typing import Batch, CbrFunc, Float, Selection
+from ._nested import NestedRetriever
 
 __all__ = ["Fuse", "fuse"]
 
@@ -60,16 +64,16 @@ def fuse[K, V, S: Float](
     )
 
     return [
-        Hit.model_construct(key=key, value=casebase[key], score=score)
-        for key, score in scores.items()
+        Hit(key=key, value=casebase[key], score=score) for key, score in scores.items()
     ]
 
 
+@serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Fuse[K, V](Ranking, AsyncCbrFunc[K, V, float]):
+class Fuse[K, V, S: Float = float](Ranking, CbrFunc[K, V, float]):
     """Fuses the rankings of several retriever functions by weighted reciprocal rank fusion, see `fuse`.
 
-    Unlike `cbrkit.retrieve.Combine`, which aggregates similarities and thus assumes them comparable,
+    Unlike `cbrkit.retrieve.Blend`, which aggregates similarities and thus assumes them comparable,
     it merges ranks, so retrievers of incomparable scores fuse well, such as a dense and a sparse one.
     The retrievers run concurrently, and the fused cases are those that the retrievers return,
     the value of the first retriever in order winning for a key.
@@ -80,21 +84,28 @@ class Fuse[K, V](Ranking, AsyncCbrFunc[K, V, float]):
         k: Smoothing constant, larger values narrow the gap between top ranks.
 
     Examples:
-        >>> from cbrkit.cycle import run_query
+        >>> from cbrkit.cycle import run_query_sync
         >>> from cbrkit.retrieve import Retriever
         >>> first = Retriever(measure=lambda case, query: float(case == query))
         >>> second = Retriever(measure=lambda case, query: float(case > query))
         >>> retriever = Fuse(retrievers=[first, second], weights=[2, 1], k=0)
-        >>> run_query({"a": 1, "b": 2}, 1, retriever).similarities
+        >>> run_query_sync({"a": 1, "b": 2}, 1, retriever).similarities
         {'a': 2.5, 'b': 2.0}
     """
 
-    retrievers: Sequence[AnyCbrFunc[K, V, Float]]
+    retrievers: Sequence[NestedRetriever[K, V, S]]
     weights: Sequence[float] | None = None
     k: int = RRF_K
 
-    async def __call__(self, batches: Batches[K, V], /) -> Results[K, V]:
+    @override
+    async def __call__(
+        self, batches: Sequence[Batch[K, V]], /
+    ) -> Sequence[Selection[K, V]]:
         return self.select(
-            fuse_rankings(rankings, self.weights, self.k)
-            for rankings in await call_all(self.retrievers, batches)
+            fuse_rankings(
+                [(ranking.casebase, ranking.similarities) for ranking in rankings],
+                self.weights,
+                self.k,
+            )
+            for rankings in await gather_all(self.retrievers, batches)
         )

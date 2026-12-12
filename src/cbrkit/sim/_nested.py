@@ -1,15 +1,12 @@
-from typing import Annotated, TypeVar
+from typing import Annotated
 
-from ..schema import Family
-from ..typing import AnySimFunc, Float
+from ..schema import Family, S, V
+from ..typing import SimFunc
 
 __all__ = ["NestedMeasure"]
 
-_V = TypeVar("_V")
-_S = TypeVar("_S", bound=Float, default=float)
-
 # a classic generic alias, since pydantic would name a `type` alias by its type arguments in JSON Schemas
-NestedMeasure = Annotated[AnySimFunc[_V, _S], Family("measure")]
+NestedMeasure = Annotated[SimFunc[V, S], Family("measure")]
 """A measure nested in a member of `cbrkit.sim.MEASURES`, which serializes by kind like them,
 see `cbrkit.sim.Measure` for fields elsewhere.
 

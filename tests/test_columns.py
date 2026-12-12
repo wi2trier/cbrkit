@@ -1,5 +1,6 @@
 """The column paths of the measures, the aggregator and AttributeValue equal their scalar reference."""
 
+import json
 import random
 from datetime import date, timedelta
 from typing import Any
@@ -78,9 +79,7 @@ def test_measure_columns(measure: ColumnSimFunc[Any], values: list[Any]):
     ],
 )
 @pytest.mark.parametrize("weights", [{}, {"a": 2.0, "b": 0.5, "c": 0.0}])
-def test_aggregator_columns(
-    func: cbrkit.typing.PoolingFunc[float], weights: dict[str, float]
-):
+def test_aggregator_columns(func: cbrkit.typing.PoolingFunc, weights: dict[str, float]):
     agg = cbrkit.sim.Aggregator(pooling=func, weights=weights, default_weight=1.5)
     keys = ["a", "b", "c", "d"]
     rng = np.random.default_rng(0)
@@ -94,7 +93,7 @@ def test_aggregator_columns(
     assert agg.columns(keys, sims, present) == pytest.approx(expected)
 
 
-def _pair_func(measure: ColumnSimFunc[Any]) -> cbrkit.typing.SimFunc[Any, float]:
+def _pair_func(measure: ColumnSimFunc[Any]) -> cbrkit.typing.PairFunc[Any, float]:
     return lambda case, query: measure(case, query)
 
 
@@ -129,7 +128,9 @@ def test_attribute_value_columns(skip_missing_query: bool):
         skip_missing_query=skip_missing_query,
     )
 
-    for actual, expected in zip(vectorised(pairs), scalar(pairs), strict=True):
+    for actual, expected in zip(
+        vectorised.batch(pairs), scalar.batch(pairs), strict=True
+    ):
         assert actual.value == pytest.approx(expected.value)
         assert actual.similarities == pytest.approx(expected.similarities)
 
@@ -145,3 +146,20 @@ def test_embedding_matrix_equals_scalar(metric: cbrkit.typing.MatrixSimFunc) -> 
     expected = [[metric(case, query) for query in queries] for case in cases]
 
     np.testing.assert_allclose(metric.matrix(cases, queries), expected)
+
+
+def test_numeric_columns_validate_like_scalars() -> None:
+    sim = cbrkit.sim.numbers.Linear(max_distance=10)
+    big = 2**60
+
+    assert sim.columns([big], [big + 1]).tolist() == [sim(big, big + 1)] == [0.9]
+
+    for bad in (*json.loads('[["1"], [null]]'), np.array([1.5j]).tolist()):
+        with pytest.raises(TypeError):
+            sim.columns(bad, [1])
+
+    with pytest.raises(TypeError):
+        cbrkit.sim.dates.DateLinear(max_distance=timedelta(days=1)).columns(
+            json.loads("[null]"),
+            [date(2024, 1, 1)],
+        )

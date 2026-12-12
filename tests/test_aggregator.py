@@ -4,7 +4,7 @@ import math
 import statistics
 
 import pytest
-from pydantic import RootModel
+from pydantic import RootModel, TypeAdapter
 
 import cbrkit
 from cbrkit.sim import pooling
@@ -196,8 +196,24 @@ def test_pooling_kinds_serialize():
 def test_custom_pooling_edge_cases():
     """Test edge cases for custom pooling functions."""
     with pytest.raises(ValueError):
-        pooling.KMin(k=0)
+        TypeAdapter(pooling.KMin).validate_python({"k": 0})
 
     # Single element
     assert cbrkit.sim.Aggregator(pooling=pooling.KMin(k=1))([0.5]) == pytest.approx(0.5)
     assert cbrkit.sim.Aggregator(pooling=pooling.KMax(k=1))([0.5]) == pytest.approx(0.5)
+
+
+def test_contributions_leave_out_zero_weights():
+    agg = cbrkit.sim.Aggregator(weights={"a": 1, "b": 0, "c": -1})
+    sims = {"a": 0.5, "b": 1.0, "c": 1.0}
+    contributions = agg.contributions(sims)
+
+    assert contributions == {"a": 0.5, "b": 0.0, "c": 0.0}
+    assert sum(contributions.values()) == pytest.approx(agg(sims))
+
+
+@pytest.mark.parametrize("pool", [pooling.Max(), pooling.Min()])
+def test_extrema_propagate_nan(pool: cbrkit.typing.WeightedPoolingFunc):
+    for values in ([math.nan, 0.5], [0.5, math.nan]):
+        assert math.isnan(pool(values))
+        assert math.isnan(pool.weighted(values, [1.0, 1.0]))

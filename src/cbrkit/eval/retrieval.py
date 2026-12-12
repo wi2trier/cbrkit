@@ -3,8 +3,11 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from ..model import QueryResult
-from ..typing import EvalMetricFunc, Float, QueryCaseMatrix
-from .common import DEFAULT_METRICS, compute, similarities_to_qrels
+from ..typing import EvalMetricFunc, Float
+from ._compute import compute
+from ._metrics import DEFAULT_METRICS
+from ._qrels import similarities_to_qrels
+from ._types import QueryCaseMatrix
 
 __all__ = ["evaluate", "to_qrels"]
 

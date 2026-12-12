@@ -2,21 +2,20 @@ import itertools
 import math
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence, Sized
+from copy import replace
 from dataclasses import dataclass, field
-from typing import Annotated, override
+from typing import Annotated, Any, ClassVar, Protocol, override
 
 import numpy as np
 import scipy
 
-from ...helpers import batchify, frozendict
-from ...model.explanation import Explanation, GraphExplanation
-from ...model.graph import Graph, Node
+from ...helpers import BatchFunc, batchify, frozendict
+from ...model.graph import Graph
 from ...model.similarity import GraphSim
-from ...typing import BatchSimFunc, Float
-from .._explain import Explainable, explain
+from ...typing import Explainable, Explanation, Float, GraphExplanation
+from .._explain import explain
 from .._nested import NestedMeasure
-from ..wrappers import transpose_value
 from ._matchers import (
     EDGE_MEASURES,
     GRAPH_MATCHERS,
@@ -75,16 +74,16 @@ def _induced_edge_candidates[K: Hashable, N, E, G](
     case: Graph[K, N, E, G],
     query: Graph[K, N, E, G],
     node_mapping: Mapping[K, K],
-    edge_matcher: ElementMatcher[E],
+    edge_pair_sims: PairSim[K],
 ) -> list[tuple[K, K]]:
+    """The legal edge pairs whose endpoints are mapped onto each other."""
     return [
-        (y_value.key, x_value.key)
-        for y_value, x_value in itertools.product(
-            query.edges.values(), case.edges.values()
-        )
-        if edge_matcher(x_value.value, y_value.value)
-        and x_value.source.key == node_mapping.get(y_value.source.key)
-        and x_value.target.key == node_mapping.get(y_value.target.key)
+        (y_key, x_key)
+        for y_key, x_key in edge_pair_sims
+        if case.edges[x_key].source.key
+        == node_mapping.get(query.edges[y_key].source.key)
+        and case.edges[x_key].target.key
+        == node_mapping.get(query.edges[y_key].target.key)
     ]
 
 
@@ -92,10 +91,9 @@ def _induced_edge_mapping[K: Hashable, N, E, G](
     case: Graph[K, N, E, G],
     query: Graph[K, N, E, G],
     node_mapping: Mapping[K, K],
-    edge_matcher: ElementMatcher[E],
     edge_pair_sims: PairSim[K],
 ) -> frozendict[K, K]:
-    candidates = _induced_edge_candidates(case, query, node_mapping, edge_matcher)
+    candidates = _induced_edge_candidates(case, query, node_mapping, edge_pair_sims)
     unique = _mutually_unique_mapping(candidates)
 
     # Without parallel edges nothing competes, so the mapping is already injective
@@ -161,6 +159,16 @@ def _best_edge_matching[K: Hashable](
     )
 
 
+class Counted(Protocol):
+    """A graph or a part of one, whose nodes and edges can be counted."""
+
+    @property
+    def nodes(self) -> Sized: ...
+
+    @property
+    def edges(self) -> Sized: ...
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class BaseGraphEditFunc[K: Hashable, N, E, G]:
     """Base class providing graph edit cost parameters.
@@ -187,12 +195,13 @@ class BaseGraphEditFunc[K: Hashable, N, E, G]:
         """Weight of an edge pair, the edit costs it saves when fully similar."""
         return self.edge_deletion_cost + self.edge_insertion_cost
 
-    def cost_upper_bound(
-        self,
-        case: Graph[K, N, E, G],
-        query: Graph[K, N, E, G],
-    ) -> float:
-        """Computes the upper bound on edit cost assuming all elements are deleted or inserted."""
+    def cost_upper_bound(self, case: Counted, query: Counted) -> float:
+        """Computes the upper bound on edit cost assuming all elements are deleted or inserted.
+
+        Args:
+            case: A graph or a part of one, see `cbrkit.sim.graphs.lap.GraphPart`.
+            query: A graph or a part of one.
+        """
         return (
             len(query.nodes) * self.node_deletion_cost
             + len(case.nodes) * self.node_insertion_cost
@@ -203,10 +212,10 @@ class BaseGraphEditFunc[K: Hashable, N, E, G]:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class BaseGraphSimFunc[K: Hashable, N, E, G](
-    ABC,
     BaseGraphEditFunc[K, N, E, G],
     Explainable[Graph[K, N, E, G]],
-    BatchSimFunc[Graph[K, N, E, G], GraphSim[K]],
+    BatchFunc[Graph[K, N, E, G], GraphSim[K]],
+    ABC,
 ):
     """Base class for graph similarity functions with node and edge matching.
 
@@ -221,6 +230,8 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
         edge_matcher: Whether two edges may be mapped onto each other, any pair by default.
     """
 
+    value_type: ClassVar[Any] = Graph
+
     node_measure: NestedMeasure[N, Float]
     edge_measure: Annotated[EdgeSimFunc[E], EDGE_MEASURES] = field(
         default_factory=SemanticEdge
@@ -231,24 +242,15 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
     edge_matcher: Annotated[ElementMatcher[E], GRAPH_MATCHERS] = field(
         default_factory=AnyElement
     )
-    _batch_node_measure: BatchSimFunc[Node[K, N], Float] = field(
-        init=False, repr=False, compare=False
-    )
 
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "_batch_node_measure",
-            batchify(transpose_value(self.node_measure)),
-        )
-
-    def __call__(
-        self, batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]], /
+    @override
+    def batch(
+        self, pairs: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]], /
     ) -> list[GraphSim[K]]:
         return [
             self.solve(x, y, sims)
             for (x, y), sims in zip(
-                batches, self.batch_pair_similarities(batches), strict=True
+                pairs, self.batch_pair_similarities(pairs), strict=True
             )
         ]
 
@@ -274,12 +276,16 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
         graph = GraphExplanation(
             exact=sim.exact,
             nodes=[
-                explain(
-                    case.nodes[sim.mapping[key]].value,
-                    query.nodes[key].value,
-                    sim.similarities[key],
-                    self.node_measure,
-                ).model_copy(update={"query": key, "case": sim.mapping[key]})
+                replace(
+                    explain(
+                        case.nodes[sim.mapping[key]].value,
+                        query.nodes[key].value,
+                        sim.similarities[key],
+                        self.node_measure,
+                    ),
+                    query=key,
+                    case=sim.mapping[key],
+                )
                 for key in query.nodes
                 if key in sim.mapping
             ],
@@ -314,9 +320,7 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
         Parallel edges let several candidates compete, which is resolved in favor of
         the most similar combination.
         """
-        return _induced_edge_mapping(
-            case, query, node_mapping, self.edge_matcher, edge_pair_sims
-        )
+        return _induced_edge_mapping(case, query, node_mapping, edge_pair_sims)
 
     def node_pairs(
         self,
@@ -358,9 +362,9 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
         whole case base, and the same holds for the edge similarity function.
         """
         node_pairs = [self.node_pairs(x, y) for x, y in batches]
-        node_values = self._batch_node_measure(
+        node_values = batchify(self.node_measure)(
             [
-                (x.nodes[x_key], y.nodes[y_key])
+                (x.nodes[x_key].value, y.nodes[y_key].value)
                 for (x, y), pairs in zip(batches, node_pairs, strict=True)
                 for y_key, x_key in pairs
             ]
@@ -429,9 +433,7 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
             )
 
         return GraphSim(
-            value=self.similarity_value(
-                case, query, node_mapping, edge_mapping, sims.nodes, sims.edges
-            ),
+            value=self.similarity_value(case, query, node_mapping, edge_mapping, sims),
             similarities=frozendict(
                 (y_key, sims.node_values[(y_key, x_key)])
                 for y_key, x_key in node_mapping.items()
@@ -451,8 +453,7 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
         query: Graph[K, N, E, G],
         node_mapping: Mapping[K, K],
         edge_mapping: Mapping[K, K],
-        node_pair_sims: Mapping[tuple[K, K], float],
-        edge_pair_sims: Mapping[tuple[K, K], float],
+        sims: PairSimilarities[K],
     ) -> float:
         """Aggregates the mapped similarities without building a `GraphSim`.
 
@@ -472,7 +473,7 @@ class BaseGraphSimFunc[K: Hashable, N, E, G](
 
         return (
             self.node_weight
-            * math.fsum(node_pair_sims[pair] for pair in node_mapping.items())
+            * math.fsum(sims.nodes[pair] for pair in node_mapping.items())
             + self.edge_weight
-            * math.fsum(edge_pair_sims[pair] for pair in edge_mapping.items())
+            * math.fsum(sims.edges[pair] for pair in edge_mapping.items())
         ) / upper_bound

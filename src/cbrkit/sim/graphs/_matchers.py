@@ -1,14 +1,15 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from functools import cache
+from typing import Any, Protocol
 
 import numpy as np
 
-from ...helpers import batchify, get_attribute, getitem_or_getattr
+from ...helpers import batchify, get_attribute
 from ...schema import Family, PythonOnly, serializable
 from ...typing import AttributeGetter, Float
 from .._nested import NestedMeasure
-from ..aggregator import Aggregator, default_aggregator
+from ..aggregator import Aggregation, Aggregator, aggregate_columns
 
 __all__ = [
     "EDGE_MEASURES",
@@ -17,6 +18,7 @@ __all__ = [
     "EdgeSimFunc",
     "ElementMatcher",
     "SameAttribute",
+    "SameBpmnFamily",
     "SemanticEdge",
 ]
 
@@ -31,8 +33,6 @@ class ElementMatcher[T](Protocol):
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AnyElement(ElementMatcher[Any]):
     """Allows to map any pair of elements."""
-
-    kind: Literal["any_element"] = field(default="any_element", repr=False)
 
     def __call__(self, case: Any, query: Any, /) -> bool:
         return True
@@ -49,12 +49,54 @@ class SameAttribute(ElementMatcher[Any]):
     """
 
     attribute: str
-    value_getter: PythonOnly[AttributeGetter] = getitem_or_getattr
-    kind: Literal["same_attribute"] = field(default="same_attribute", repr=False)
+    value_getter: PythonOnly[AttributeGetter | None] = None
 
     def __call__(self, case: Any, query: Any, /) -> bool:
         return get_attribute(case, self.attribute, self.value_getter) == get_attribute(
             query, self.attribute, self.value_getter
+        )
+
+
+@cache
+def _bpmn_family(tag: str | None) -> str:
+    """The family of a BPMN element type, `TEvent`, `TActivity`, `TGateway`, or its own class."""
+    from ...model.graph import bpmn, bpmn_class
+
+    cls = bpmn_class(tag)
+
+    return next(
+        (
+            family.__name__
+            for family in (bpmn.TEvent, bpmn.TActivity, bpmn.TGateway)
+            if issubclass(cls, family)
+        ),
+        cls.__name__,
+    )
+
+
+@serializable
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SameBpmnFamily(ElementMatcher[Mapping[str, Any]]):
+    """Allows to map two BPMN elements only if both are events, both activities, or both gateways.
+
+    Other elements, such as data references and participants, map to those of their type.
+    This keeps the search for a mapping small and rules out mapping a task onto a gateway.
+    The values are those of `cbrkit.model.graph.from_bpmn` and need the `bpmn` extra.
+
+    Args:
+        attribute: Name of the attribute that holds the BPMN type.
+
+    Examples:
+        >>> matcher = SameBpmnFamily()
+        >>> matcher({"type": "userTask"}, {"type": "serviceTask"}), matcher({"type": "task"}, {"type": "endEvent"})
+        (True, False)
+    """
+
+    attribute: str = "type"
+
+    def __call__(self, case: Mapping[str, Any], query: Mapping[str, Any], /) -> bool:
+        return _bpmn_family(case.get(self.attribute)) == _bpmn_family(
+            query.get(self.attribute)
         )
 
 
@@ -88,15 +130,17 @@ class SemanticEdge[E](EdgeSimFunc[E]):
     """
 
     value_measure: NestedMeasure[E, Float] | None = None
-    aggregator: Aggregator = default_aggregator
-    kind: Literal["semantic_edge"] = field(default="semantic_edge", repr=False)
+    aggregator: Aggregation = field(default_factory=Aggregator)
 
     def __call__(self, batches: Sequence[tuple[E, E, float, float]], /) -> list[float]:
         endpoints = np.array(
             [(source, target) for _, _, source, target in batches], dtype=np.float64
         ).reshape(-1, 2)
-        sims = self.aggregator.columns(
-            ("source", "target"), endpoints, np.ones(endpoints.shape, dtype=np.bool_)
+        sims = aggregate_columns(
+            self.aggregator,
+            ("source", "target"),
+            endpoints,
+            np.ones(endpoints.shape, dtype=np.bool_),
         )
 
         if self.value_measure is not None:
@@ -115,7 +159,7 @@ class SemanticEdge[E](EdgeSimFunc[E]):
 
 GRAPH_MATCHERS = Family(
     "element matcher",
-    (AnyElement, SameAttribute),
+    (AnyElement, SameAttribute, SameBpmnFamily),
 )
 
 EDGE_MEASURES = Family(

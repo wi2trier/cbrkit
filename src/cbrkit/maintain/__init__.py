@@ -20,7 +20,8 @@ applied as one mutation of a `cbrkit.typing.Storage`.
 Maintaining:
 - `Maintainer`: Reviews the stored cases it is given and plans their changes purely,
   merging or removing duplicates, removing inconsistent cases, and removing cases by competence,
-  which `cbrkit.model.replan` applies to a storage.
+  which `cbrkit.model.replan(maintainer.plan, storage)` applies to a storage,
+  within the groups of its `partition` if it has one.
 
 Reviewing, which `Maintainer.plan` returns as the `reviews` of its changes with a competence threshold:
 - `Competence`: The competence of every case after Smyth and Keane (1995),
@@ -42,7 +43,7 @@ Example:
     [('remove', 0)]
 """
 
-from .build import Maintainer
+from ._maintainer import Maintainer
 from .review import CATEGORIES, Competence, Matrix, duplicates, pairwise
 
 __all__ = ["CATEGORIES", "Competence", "Maintainer", "Matrix", "duplicates", "pairwise"]

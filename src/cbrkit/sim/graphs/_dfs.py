@@ -3,12 +3,12 @@ import logging
 import math
 from collections import deque
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from dataclasses import dataclass
+from typing import Annotated, override
 
 from pydantic import Field
 
-from ..._lazy import extra_hint
+from ..._lazy import EXTRAS
 from ...helpers import frozendict
 from ...model.graph import Graph, NetworkxEdge, NetworkxNode
 from ...model.similarity import GraphSim
@@ -39,12 +39,11 @@ class DFS[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G]):
         roots: Pair of query and case nodes that have to be mapped onto each other.
     """
 
-    max_iterations: Annotated[int, Field(ge=0)] | None = None
+    max_iterations: Annotated[int, Field(ge=1)] | None = None
     upper_bound: float | None = None
     strictly_decreasing: bool = True
-    timeout: Annotated[float, Field(ge=0)] | None = None
+    timeout: Annotated[float, Field(gt=0)] | None = None
     roots: PythonOnly[RootsFunc[K, N, E, G] | None] = None
-    kind: Literal["dfs"] = field(default="dfs", repr=False)
 
     @override
     def solve(
@@ -53,10 +52,10 @@ class DFS[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G]):
         query: Graph[K, N, E, G],
         sims: PairSimilarities[K],
     ) -> GraphSim[K]:
-        with extra_hint("cbrkit.sim.graphs.DFS"):
+        with EXTRAS.hint("cbrkit.sim.graphs.DFS"):
             import networkx as nx
 
-            from ...model.graph._networkx import to_networkx
+            from ...model.graph import to_networkx
 
         x_nx = to_networkx(case)
         y_nx = to_networkx(query)

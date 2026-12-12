@@ -1,15 +1,15 @@
 """sentence-transformers sparse embedding provider."""
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast, override
+from typing import override
 
+import anyio.to_thread
 import sentence_transformers
 
-from ...._util import encode
 from ....typing import EmbeddingFunc, SparseVector
 from ..core import Asymmetric
+from ..models import encode
 
 
 @dataclass(slots=True, frozen=True)
@@ -21,8 +21,7 @@ class SparseEncoder(Asymmetric, EmbeddingFunc[str, SparseVector]):
     corresponds to a vocabulary token and the value represents the token's
     importance.
     The weights of a model given by name are loaded on the first call,
-    once per process for every instance on the same device until `cbrkit.helpers.release`, so its `queries` share them,
-    and the texts are encoded in a worker thread.
+    once per process for every instance on the same device until `cbrkit.sim.embed.models.release`, so its `queries` share them.
     Queries and documents are encoded with the encoders and prompts of the model,
     such as the lighter query encoder of an inference-free model, or with the prefixes of `Asymmetric` if set.
 
@@ -45,13 +44,15 @@ class SparseEncoder(Asymmetric, EmbeddingFunc[str, SparseVector]):
         if not values:
             return []
 
-        embeddings = await asyncio.to_thread(
-            encode,
+        return await anyio.to_thread.run_sync(self._encode, values)
+
+    def _encode(self, values: Sequence[str]) -> Sequence[SparseVector]:
+        embeddings = encode(
             sentence_transformers.SparseEncoder,
             self.model,
             self.device,
             self.input_type,
-            cast(list[str], values),
+            list(values),
             prompt=self.prefix or None,
             batch_size=self.batch_size,
             show_progress_bar=self.show_progress_bar,

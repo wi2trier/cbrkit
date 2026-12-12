@@ -6,14 +6,20 @@ and `Cosine` and `Dot` also every case against every query at once (`cbrkit.typi
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Literal, override
+from dataclasses import dataclass
+from typing import override
 
 import numpy as np
 import numpy.typing as npt
 
 from ...schema import Family, serializable
-from ...typing import ColumnSimFunc, MatrixSimFunc, NumpyArray, SimFunc, SparseVector
+from ...typing import (
+    ColumnSimFunc,
+    MatrixSimFunc,
+    NumpyArray,
+    PairFunc,
+    SparseVector,
+)
 
 
 def _cosine(dots: NumpyArray, norms: NumpyArray) -> NumpyArray:
@@ -76,8 +82,6 @@ class Cosine(_Dense, MatrixSimFunc):
                [0.]])
     """
 
-    kind: Literal["cosine"] = field(default="cosine", repr=False)
-
     @override
     def _rows(self, cases: NumpyArray, queries: NumpyArray, /) -> NumpyArray:
         norms = _norms(cases, queries)
@@ -95,8 +99,6 @@ class Cosine(_Dense, MatrixSimFunc):
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Dot(_Dense, MatrixSimFunc):
     """Dot product similarity for dense vectors, normalized to [0, 1]."""
-
-    kind: Literal["dot"] = field(default="dot", repr=False)
 
     @override
     def _rows(self, cases: NumpyArray, queries: NumpyArray, /) -> NumpyArray:
@@ -117,8 +119,6 @@ class Dot(_Dense, MatrixSimFunc):
 class Angular(_Dense):
     """Angular similarity for dense vectors."""
 
-    kind: Literal["angular"] = field(default="angular", repr=False)
-
     @override
     def _rows(self, cases: NumpyArray, queries: NumpyArray, /) -> NumpyArray:
         norms = _norms(cases, queries)
@@ -134,8 +134,6 @@ class Angular(_Dense):
 class Euclidean(_Dense):
     """Euclidean distance-based similarity for dense vectors."""
 
-    kind: Literal["euclidean"] = field(default="euclidean", repr=False)
-
     @override
     def _rows(self, cases: NumpyArray, queries: NumpyArray, /) -> NumpyArray:
         return 1.0 / (1.0 + np.linalg.norm(cases - queries, axis=-1))
@@ -146,8 +144,6 @@ class Euclidean(_Dense):
 class Manhattan(_Dense):
     """Manhattan distance-based similarity for dense vectors."""
 
-    kind: Literal["manhattan"] = field(default="manhattan", repr=False)
-
     @override
     def _rows(self, cases: NumpyArray, queries: NumpyArray, /) -> NumpyArray:
         return 1.0 / (1.0 + np.abs(cases - queries).sum(axis=-1))
@@ -155,7 +151,7 @@ class Manhattan(_Dense):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SparseDot(SimFunc[SparseVector, float]):
+class SparseDot(PairFunc[SparseVector, float]):
     """Dot product similarity for sparse vectors.
 
     Computes the dot product over shared dimensions and normalizes
@@ -167,8 +163,6 @@ class SparseDot(SimFunc[SparseVector, float]):
         >>> SparseDot()({}, {0: 1.0})
         0.0
     """
-
-    kind: Literal["sparse_dot"] = field(default="sparse_dot", repr=False)
 
     @override
     def __call__(self, u: SparseVector, v: SparseVector) -> float:
@@ -183,7 +177,7 @@ class SparseDot(SimFunc[SparseVector, float]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SparseCosine(SimFunc[SparseVector, float]):
+class SparseCosine(PairFunc[SparseVector, float]):
     """Cosine similarity for sparse vectors.
 
     Computes cosine similarity between two sparse vectors and normalizes
@@ -197,8 +191,6 @@ class SparseCosine(SimFunc[SparseVector, float]):
         >>> SparseCosine()({}, {0: 1.0})
         0.0
     """
-
-    kind: Literal["sparse_cosine"] = field(default="sparse_cosine", repr=False)
 
     @override
     def __call__(self, u: SparseVector, v: SparseVector) -> float:

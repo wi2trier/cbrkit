@@ -13,12 +13,13 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 
 import cbrkit
-from cbrkit.helpers import batched, unbatchify
+from cbrkit.helpers import BatchFunc
 from cbrkit.model.graph import Graph, from_dict
-from cbrkit.sim.graphs import InitEmpty, InitFromMeasure, SemanticEdge, astar
-from cbrkit.sim.graphs.lap import incident_edges
+from cbrkit.sim.graphs import EmptyMapping, FromMeasure, SemanticEdge, astar
+from cbrkit.sim.graphs.lap import GraphPart, build_part_cost_matrix
 
 type AnyGraph = Graph[Any, Any, Any, Any]
 
@@ -72,7 +73,7 @@ def batch_measures(*, partial_mapping: bool = False, **kwargs: Any) -> dict[str,
 
 
 def measures(**kwargs: Any) -> dict[str, Any]:
-    return {name: unbatchify(func) for name, func in batch_measures(**kwargs).items()}
+    return dict(batch_measures(**kwargs))
 
 
 MEASURES = measures(node_measure=equality)
@@ -168,11 +169,11 @@ def test_astar_searches_competing_edges_from_default_initialization() -> None:
         "node_matcher": lambda a, b: a == b,
     }
 
-    sim = unbatchify(astar.Astar(**kwargs))(x, y)
+    sim = astar.Astar(**kwargs)(x, y)
 
     assert sim.value == pytest.approx(1.0)
     assert dict(sim.edge_mapping) == {"e0": "e1", "e1": "e0"}
-    assert sim.value == unbatchify(cbrkit.sim.graphs.BruteForce(**kwargs))(x, y).value
+    assert sim.value == cbrkit.sim.graphs.BruteForce(**kwargs)(x, y).value
 
 
 def test_edge_matching_does_not_trade_similarity_for_count() -> None:
@@ -236,8 +237,8 @@ PARTIAL_QUERY = graph({"n0": "A", "n1": "A"}, {"e0": ("n1", "n1", "B")})
 
 def test_partial_mapping_must_be_enabled_for_the_optimum() -> None:
     """G2: the smaller default search omits the branch required for the optimum."""
-    default_func = unbatchify(astar.Astar(node_measure=equality))
-    exact_func = unbatchify(astar.Astar(node_measure=equality, partial_mapping=True))
+    default_func = astar.Astar(node_measure=equality)
+    exact_func = astar.Astar(node_measure=equality, partial_mapping=True)
     default_sim = default_func(PARTIAL_CASE, PARTIAL_QUERY)
     exact_sim = exact_func(PARTIAL_CASE, PARTIAL_QUERY)
 
@@ -256,16 +257,13 @@ def expanded_states(enabled: bool) -> tuple[float, int]:
             case: AnyGraph,
             query: AnyGraph,
             state: Any,
-            node_pair_sims: Any,
-            edge_pair_sims: Any,
+            sims: Any,
         ) -> float:
             visited.append(1)
 
-            return super().compute_priority(
-                case, query, state, node_pair_sims, edge_pair_sims
-            )
+            return super().compute_priority(case, query, state, sims)
 
-    sim = unbatchify(counting(node_measure=equality, partial_mapping=enabled))(
+    sim = counting(node_measure=equality, partial_mapping=enabled)(
         PARTIAL_CASE, PARTIAL_QUERY
     )
 
@@ -286,7 +284,7 @@ def test_zero_similarity_node_is_mapped() -> None:
     """G4: `dfs` tested the similarity for truthiness, so zero meant infeasible."""
     x = graph({"a": "A", "b": "B"}, {"e": ("a", "b", None)})
     y = graph({"a": "A", "b": "Z"}, {"e": ("a", "b", None)})
-    sim = unbatchify(cbrkit.sim.graphs.DFS(node_measure=equality))(x, y)
+    sim = cbrkit.sim.graphs.DFS(node_measure=equality)(x, y)
 
     assert dict(sim.mapping) == {"a": "a", "b": "b"}
 
@@ -303,7 +301,7 @@ def test_vf2_visits_every_subgraph_once() -> None:
 
     x = graph({"c0": "Z"}, {})
     y = graph({f"n{i}": "A" for i in range(6)}, {})
-    counting(node_measure=equality, node_matcher=lambda a, b: a == b)([(x, y)])
+    counting(node_measure=equality, node_matcher=lambda a, b: a == b).batch([(x, y)])
 
     assert len(visited) == len(set(visited)) == 2**6
 
@@ -338,20 +336,25 @@ def test_dead_end_branch_keeps_its_mapping() -> None:
         """Selects one element and then declines to select any further one."""
 
         def __call__(
-            self, x: AnyGraph, y: AnyGraph, s: Any, node_sims: Any, edge_sims: Any
+            self,
+            x: AnyGraph,
+            y: AnyGraph,
+            s: Any,
+            sims: Any,
+            costs: Any,
         ) -> Any:
             if len(s.open_y_nodes) + len(s.open_y_edges) < len(y.nodes) + len(y.edges):
                 return None
 
-            return astar.InOrder()(x, y, s, node_sims, edge_sims)
+            return astar.InOrder()(x, y, s, sims, costs)
 
     x = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
     y = graph({"m0": "A", "m1": "B"}, {"f0": ("m0", "m1", None)})
     sim = astar.Astar(
         node_measure=equality,
         selection=give_up_after_one(),
-        init=InitEmpty(),
-    )([(x, y)])[0]
+        init=EmptyMapping(),
+    )(x, y)
 
     assert sim.mapping
 
@@ -360,11 +363,13 @@ def test_search_starts_from_a_measure() -> None:
     """A measure as the initialization was told apart from the inits by its MRO."""
     x = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
     y = graph({"m0": "A", "m1": "B"}, {"f0": ("m0", "m1", None)})
-    init = InitFromMeasure(measure=cbrkit.sim.graphs.LAP(node_measure=equality))
+    init = FromMeasure(measure=cbrkit.sim.graphs.LAP(node_measure=equality))
     func = astar.Astar(node_measure=equality, init=init)
 
-    assert func.init_search_state(x, y).node_mapping == {"m0": "n0", "m1": "n1"}
-    assert unbatchify(func)(x, y).value == 1.0
+    sims = func.batch_pair_similarities([(x, y)])[0]
+
+    assert func.init_search_state(x, y, sims).node_mapping == {"m0": "n0", "m1": "n1"}
+    assert func(x, y).value == 1.0
 
 
 def test_pathlength_weight_favors_long_paths() -> None:
@@ -375,12 +380,11 @@ def test_pathlength_weight_favors_long_paths() -> None:
         node_measure=equality, pathlength_weight=2, node_deletion_cost=0.5
     )
     sims = func.batch_pair_similarities([(x, y)])[0]
-    node_sims, edge_sims = sims.nodes, sims.edges
-    root = func.init_search_state(x, y)
-    deeper = func.expand(x, y, root, node_sims, edge_sims)[0]
+    root = func.init_search_state(x, y, sims)
+    deeper = func.expand(x, y, root, sims)[0]
 
-    root_priority = func.compute_priority(x, y, root, node_sims, edge_sims)
-    deeper_priority = func.compute_priority(x, y, deeper, node_sims, edge_sims)
+    root_priority = func.compute_priority(x, y, root, sims)
+    deeper_priority = func.compute_priority(x, y, deeper, sims)
 
     assert root_priority > 0.0
     assert deeper_priority < root_priority
@@ -414,10 +418,10 @@ def test_vf2_backends_agree() -> None:
         x, y = random_graph(rng), random_graph(rng)
         networkx = cbrkit.sim.graphs.VF2Networkx(
             node_measure=equality, node_matcher=matcher
-        )([(x, y)])[0]
+        )(x, y)
         rustworkx = cbrkit.sim.graphs.VF2Rustworkx(
             node_measure=equality, node_matcher=matcher
-        )([(x, y)])[0]
+        )(x, y)
 
         assert networkx.value == pytest.approx(rustworkx.value)
 
@@ -429,23 +433,47 @@ def test_connected_edges_are_ordered() -> None:
         {f"e{i}": ("alpha", "beta", None) for i in range(4)},
     )
 
-    assert incident_edges(g)["alpha"] == list(g.edges.keys())
+    assert GraphPart.of(g).incident["alpha"] == list(g.edges.keys())
+
+
+@pytest.mark.parametrize("backend", ["VF2Networkx", "VF2Rustworkx"])
+def test_vf2_ties_are_broken_by_key_order(backend: str) -> None:
+    """Ties compared the representation of the mapping, which ranks 10 before 2."""
+    x: AnyGraph = from_dict({"nodes": {2: "A", 10: "A"}, "edges": {}, "value": None})
+    y = graph({"q": "A"}, {})
+    func = getattr(cbrkit.sim.graphs, backend)(node_measure=equality)
+
+    assert dict(func(x, y).mapping) == {"q": 2}
+
+
+def test_lap_helpers_use_the_edit_costs_of_the_caller() -> None:
+    """The heuristic and selection of A* built their matrices from their own default costs."""
+    x = graph({"n0": "A", "n1": "B"}, {})
+    y = graph({"m0": "A", "m1": "C"}, {})
+    func = astar.Astar(node_measure=equality, node_deletion_cost=3.0)
+    sims = func.batch_pair_similarities([(x, y)])[0]
+    state = func.init_search_state(x, y, sims)
+    matrix = build_part_cost_matrix(
+        func, GraphPart.of(x), GraphPart.of(y), sims.nodes, sims.edges
+    )
+
+    assert matrix[0, 2] == pytest.approx(3.0 / 6.0)
+    assert astar.OpenAssignment()(x, y, state, sims, func) == (pytest.approx(3.0))
 
 
 DETERMINISM_SCRIPT = """
 import random
 import cbrkit
-from cbrkit.helpers import unbatchify
 from tests.test_graph_defects import astar, graph, measures
 
 rng = random.Random(3)
 funcs = measures(node_measure=lambda x, y: 1.0 if x[0] == y[0] else 0.5)
-funcs["astar_budget"] = unbatchify(astar.Astar(
+funcs["astar_budget"] = astar.Astar(
     node_measure=lambda x, y: 1.0 if x[0] == y[0] else 0.5, max_expansions=3
-))
-funcs["qap_budget"] = unbatchify(cbrkit.sim.graphs.QAP(
+)
+funcs["qap_budget"] = cbrkit.sim.graphs.QAP(
     node_measure=lambda x, y: 1.0 if x[0] == y[0] else 0.5, max_expansions=0
-))
+)
 
 for _ in range(10):
     pair = []
@@ -493,7 +521,7 @@ def test_lap_explains_attribute_scores() -> None:
         node_measure=node_measure,
         node_matcher=lambda a, b: a["kind"] == b["kind"],
     )
-    explanation = cbrkit.sim.explain(x, y, func([(x, y)])[0], func)
+    explanation = cbrkit.sim.explain(x, y, func(x, y), func)
     mapping = explanation.graph
 
     assert explanation.similarity == 0.5 and mapping is not None
@@ -510,28 +538,28 @@ def test_measures_batch_node_similarities(name: str) -> None:
     """Node similarities were computed per graph pair, so per case for a case base."""
     calls: list[int] = []
 
-    @batched
-    def node_measure(batches: Any) -> list[float]:
-        calls.append(len(batches))
+    class NodeMeasure(BatchFunc[Any, float]):
+        def batch(self, pairs: Any) -> list[float]:
+            calls.append(len(pairs))
 
-        return [equality(x, y) for x, y in batches]
+            return [equality(x, y) for x, y in pairs]
+
+    node_measure = NodeMeasure()
 
     g = graph({"n0": "A", "n1": "B"}, {"e0": ("n0", "n1", None)})
     func = batch_measures(node_measure=node_measure)[name]
 
-    assert [sim.value for sim in func([(g, g), (g, g)])] == [1.0, 1.0]
+    assert [sim.value for sim in func.batch([(g, g), (g, g)])] == [1.0, 1.0]
     assert calls == [8]
 
 
 def test_budgets_return_approximate_results() -> None:
     """Budgets have to cut the search deterministically and flag the result."""
     rng = random.Random(5)
-    optimum = unbatchify(cbrkit.sim.graphs.BruteForce(node_measure=equality))
-    lap = unbatchify(cbrkit.sim.graphs.LAP(node_measure=equality))
-    qap = unbatchify(cbrkit.sim.graphs.QAP(node_measure=equality, max_expansions=0))
-    search = unbatchify(
-        astar.Astar(node_measure=equality, partial_mapping=True, max_expansions=1)
-    )
+    optimum = cbrkit.sim.graphs.BruteForce(node_measure=equality)
+    lap = cbrkit.sim.graphs.LAP(node_measure=equality)
+    qap = cbrkit.sim.graphs.QAP(node_measure=equality, max_expansions=0)
+    search = astar.Astar(node_measure=equality, partial_mapping=True, max_expansions=1)
     results = []
 
     for _ in range(25):
@@ -546,3 +574,19 @@ def test_budgets_return_approximate_results() -> None:
         results += [qap_sim.exact, astar_sim.exact]
 
     assert not all(results)
+
+
+def test_search_budgets_need_a_positive_limit() -> None:
+    """A budget of zero iterations silently scored every pair 0.0."""
+    equality = cbrkit.sim.generic.Equality()
+
+    for cls in (cbrkit.sim.graphs.DFS, cbrkit.sim.graphs.VF2Networkx):
+        with pytest.raises(ValueError):
+            TypeAdapter(cls).validate_python(
+                {"node_measure": equality, "max_iterations": 0}
+            )
+
+    with pytest.raises(ValueError):
+        TypeAdapter(cbrkit.sim.graphs.DFS).validate_python(
+            {"node_measure": equality, "timeout": 0}
+        )

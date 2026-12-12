@@ -1,8 +1,7 @@
-import itertools
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, Protocol, cast, override
+from typing import Annotated, Protocol, override
 
 from ..._util import sorted_keys
 from ...helpers import batchify, frozendict
@@ -16,17 +15,15 @@ from ._base import (
     _induced_edge_candidates,
     _mutually_unique_mapping,
 )
-from ._matchers import ElementMatcher
 
 __all__ = [
     "SEARCH_INITS",
-    "InitEmpty",
-    "InitFromMeasure",
-    "InitUniqueMatches",
+    "EmptyMapping",
+    "FromMeasure",
     "SearchGraphSimFunc",
     "SearchState",
     "SearchStateInit",
-    "next_elem",
+    "UniqueMatches",
 ]
 
 
@@ -56,44 +53,13 @@ class SearchState[K: Hashable]:
     open_x_edges: frozenset[K]
 
 
-def next_elem[K: Hashable](
-    elements: Collection[K],
-    key: Callable[[K], Any] | None = None,
-) -> K:
-    """Select the next element from a set deterministically.
-
-    Returns the smallest element, compared by their representation if they are not
-    orderable.
-
-    Args:
-        elements: Set of elements to choose from
-
-    Returns:
-        A single element from the set
-
-    Raises:
-        ValueError: If the set is empty
-    """
-    if not elements:
-        raise ValueError("Cannot select from empty set")
-
-    if len(elements) == 1:
-        return next(iter(elements))
-
-    try:
-        return min(cast(Iterable[Any], elements), key=key)
-    except TypeError:
-        return min(elements, key=lambda elem: repr(key(elem) if key else elem))
-
-
 class SearchStateInit[K: Hashable, N, E, G](Protocol):
     """Initializes the search states of many graph pairs at once, each given as a case and a query."""
 
     def __call__(
         self,
         batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]],
-        node_matcher: ElementMatcher[N],
-        edge_matcher: ElementMatcher[E],
+        sims: Sequence[PairSimilarities[K]],
         /,
     ) -> Sequence[SearchState[K]]: ...
 
@@ -117,50 +83,42 @@ def _state[K: Hashable, N, E, G](
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class InitEmpty[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
+class EmptyMapping[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
     """Initializes search with an empty mapping."""
-
-    kind: Literal["empty"] = field(default="empty", repr=False)
 
     def __call__(
         self,
         batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]],
-        node_matcher: ElementMatcher[N],
-        edge_matcher: ElementMatcher[E],
+        sims: Sequence[PairSimilarities[K]],
     ) -> list[SearchState[K]]:
         return [_state(x, y, frozendict(), frozendict()) for x, y in batches]
 
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class InitUniqueMatches[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
+class UniqueMatches[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
     """Initializes search by pre-mapping uniquely matchable nodes and edges."""
-
-    kind: Literal["unique_matches"] = field(default="unique_matches", repr=False)
 
     def __call__(
         self,
         batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]],
-        node_matcher: ElementMatcher[N],
-        edge_matcher: ElementMatcher[E],
+        sims: Sequence[PairSimilarities[K]],
     ) -> list[SearchState[K]]:
-        return [self.unique(x, y, node_matcher, edge_matcher) for x, y in batches]
+        return [
+            self.unique(x, y, pair_sims)
+            for (x, y), pair_sims in zip(batches, sims, strict=True)
+        ]
 
     @staticmethod
     def unique(
         case: Graph[K, N, E, G],
         query: Graph[K, N, E, G],
-        node_matcher: ElementMatcher[N],
-        edge_matcher: ElementMatcher[E],
+        sims: PairSimilarities[K],
     ) -> SearchState[K]:
         """The state of a single pair, which maps the elements with a single legal counterpart."""
-        node_mapping = _mutually_unique_mapping(
-            (y_key, x_key)
-            for y_key, x_key in itertools.product(query.nodes.keys(), case.nodes.keys())
-            if node_matcher(case.nodes[x_key].value, query.nodes[y_key].value)
-        )
+        node_mapping = _mutually_unique_mapping(sims.nodes)
         edge_mapping = _mutually_unique_mapping(
-            _induced_edge_candidates(case, query, node_mapping, edge_matcher)
+            _induced_edge_candidates(case, query, node_mapping, sims.edges)
         )
 
         return _state(case, query, node_mapping, edge_mapping)
@@ -168,7 +126,7 @@ class InitUniqueMatches[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class InitFromMeasure[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
+class FromMeasure[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
     """Initializes search with the mapping of another graph measure, such as a fast `LAP`, which maps all pairs in one batch.
 
     Args:
@@ -176,13 +134,11 @@ class InitFromMeasure[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
     """
 
     measure: NestedMeasure[Graph[K, N, E, G], GraphSim[K]]
-    kind: Literal["from_measure"] = field(default="from_measure", repr=False)
 
     def __call__(
         self,
         batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]],
-        node_matcher: ElementMatcher[N],
-        edge_matcher: ElementMatcher[E],
+        sims: Sequence[PairSimilarities[K]],
     ) -> list[SearchState[K]]:
         return [
             _state(x, y, sim.mapping, sim.edge_mapping)
@@ -194,7 +150,7 @@ class InitFromMeasure[K: Hashable, N, E, G](SearchStateInit[K, N, E, G]):
 
 SEARCH_INITS = Family(
     "search initialization",
-    (InitEmpty, InitUniqueMatches, InitFromMeasure),
+    (EmptyMapping, UniqueMatches, FromMeasure),
 )
 
 
@@ -216,21 +172,20 @@ class SearchGraphSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC
     """
 
     init: Annotated[SearchStateInit[K, N, E, G], SEARCH_INITS] = field(
-        default_factory=InitUniqueMatches
+        default_factory=UniqueMatches
     )
     partial_mapping: bool = False
 
     @override
-    def __call__(
-        self, batches: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]], /
+    def batch(
+        self, pairs: Sequence[tuple[Graph[K, N, E, G], Graph[K, N, E, G]]], /
     ) -> list[GraphSim[K]]:
-        states = self.init(batches, self.node_matcher, self.edge_matcher)
+        sims = self.batch_pair_similarities(pairs)
+        states = self.init(pairs, sims)
 
         return [
-            self.search(x, y, sims, state)
-            for (x, y), sims, state in zip(
-                batches, self.batch_pair_similarities(batches), states, strict=True
-            )
+            self.search(x, y, pair_sims, state)
+            for (x, y), pair_sims, state in zip(pairs, sims, states, strict=True)
         ]
 
     @override
@@ -240,7 +195,7 @@ class SearchGraphSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC
         query: Graph[K, N, E, G],
         sims: PairSimilarities[K],
     ) -> GraphSim[K]:
-        return self.search(case, query, sims, self.init_search_state(case, query))
+        return self.search(case, query, sims, self.init_search_state(case, query, sims))
 
     @abstractmethod
     def search(
@@ -254,10 +209,13 @@ class SearchGraphSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC
         ...
 
     def init_search_state(
-        self, case: Graph[K, N, E, G], query: Graph[K, N, E, G]
+        self,
+        case: Graph[K, N, E, G],
+        query: Graph[K, N, E, G],
+        sims: PairSimilarities[K],
     ) -> SearchState[K]:
         """Initializes the search state of a single pair using the configured init function."""
-        return self.init([(case, query)], self.node_matcher, self.edge_matcher)[0]
+        return self.init([(case, query)], [sims])[0]
 
     def finished(self, state: SearchState[K]) -> bool:
         """Returns True when all query nodes and edges have been processed."""

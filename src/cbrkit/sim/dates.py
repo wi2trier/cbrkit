@@ -6,9 +6,9 @@ Naive datetimes are interpreted as UTC, and a date is the midnight of its day.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Literal, override
+from typing import override
 
 import numpy as np
 
@@ -22,6 +22,9 @@ type Temporal = date | datetime | timedelta | str
 
 def seconds(value: Temporal) -> float:
     """Converts a temporal value to seconds, since the epoch for points in time.
+
+    Raises:
+        TypeError: If the value is not temporal, such as None.
 
     Examples:
         >>> seconds("1970-01-02")
@@ -39,6 +42,8 @@ def seconds(value: Temporal) -> float:
             return datetime(value.year, value.month, value.day, tzinfo=UTC).timestamp()
         case str():
             return seconds(datetime.fromisoformat(value))
+        case _:
+            raise TypeError(f"Expected a temporal value, got {value!r}")
 
 
 @serializable
@@ -62,7 +67,6 @@ class DateLinear(ColumnSimFunc[Temporal]):
 
     max_distance: timedelta
     min_distance: timedelta = timedelta(0)
-    kind: Literal["date_linear"] = field(default="date_linear", repr=False)
 
     def __post_init__(self) -> None:
         if self.max_distance < self.min_distance:

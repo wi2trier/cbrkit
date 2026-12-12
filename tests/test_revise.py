@@ -24,7 +24,7 @@ def test_revise_assess_only():
         ),
     )
 
-    result = cbrkit.cycle.run_query(casebase, query, reviser)
+    result = cbrkit.cycle.run_query_sync(casebase, query, reviser)
 
     assert len(result.casebase) == 2
     assert len(result.similarities) == 2
@@ -43,7 +43,7 @@ def test_revise_with_repair(small_casebase, simple_query, sim_func_simple):
     reviser = cbrkit.revise.Reviser(
         measure=sim_func_simple, repair=repair, min_similarity=0.99
     )
-    result = cbrkit.cycle.run_query(casebase, simple_query, reviser)
+    result = cbrkit.cycle.run_query_sync(casebase, simple_query, reviser)
 
     assert result.casebase == {0: simple_query, 1: simple_query, 2: simple_query}
     assert result.casebase[2] is casebase[2]
@@ -66,7 +66,7 @@ def test_revise_pair():
         ),
     )
 
-    result = cbrkit.cycle.run_query({"case": case}, query, reviser)
+    result = cbrkit.cycle.run_query_sync({"case": case}, query, reviser)
 
     assert float(result.similarities["case"]) == 0.98
 
@@ -77,15 +77,32 @@ def test_revise_result(medium_casebase, simple_query, sim_func_simple):
 
     retriever = cbrkit.retrieve.Retriever(measure=sim_func_simple, limit=2)
 
-    retrieval_result = cbrkit.cycle.run_query(casebase, simple_query, retriever)
+    retrieval_result = cbrkit.cycle.run_query_sync(casebase, simple_query, retriever)
     assert len(retrieval_result.casebase) == 2
 
     reviser = cbrkit.revise.Reviser(measure=sim_func_simple)
 
-    revise_result = cbrkit.cycle.run_query(
+    revise_result = cbrkit.cycle.run_query_sync(
         retrieval_result.casebase, retrieval_result.query, reviser
     )
 
     assert len(revise_result.casebase) == 2
     for score in revise_result.similarities.values():
         assert 0.0 <= float(score) <= 1.0
+
+
+def test_revise_repair_decides_on_the_normalized_scores():
+    """The failing solutions are those below the threshold of the final selection."""
+
+    def quality(case: int, query: int) -> float:
+        return case / query
+
+    reviser = cbrkit.revise.Reviser(
+        measure=quality,
+        repair=lambda case, query: query,
+        min_similarity=0.5,
+        normalize_scores=True,
+    )
+    result = cbrkit.cycle.run_query_sync({"a": 6, "b": 10}, 10, reviser)
+
+    assert result.casebase == {"a": 10, "b": 10}

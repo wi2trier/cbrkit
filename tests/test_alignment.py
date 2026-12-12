@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 import cbrkit
-from cbrkit.helpers import unbatchify
 from cbrkit.model.graph import Graph, from_dict
 from cbrkit.sim.collections import DTW, TWED, OptimalMapping, SmithWaterman
 from cbrkit.sim.generic import Equality
@@ -31,7 +30,7 @@ ALIGNERS: dict[str, Callable[..., Any]] = {
 
 
 def aligner(name: str) -> Callable[[Any, Any], Any]:
-    return unbatchify(ALIGNERS[name](node_measure=equality))
+    return ALIGNERS[name](node_measure=equality)
 
 
 def weighted_sim(weights: list[list[float]]) -> NodeSim:
@@ -70,7 +69,7 @@ def test_self_similarity_is_one(name: str) -> None:
 @pytest.mark.parametrize("name", ALIGNERS.keys())
 def test_agrees_with_astar(name: str) -> None:
     """D2: the aligners normalized twice, so their scale was not comparable to A*."""
-    baseline = unbatchify(cbrkit.sim.graphs.Astar(node_measure=equality))
+    baseline = cbrkit.sim.graphs.Astar(node_measure=equality)
 
     for query in (CHAIN_X, CHAIN_Y, SHORT_Y):
         expected = baseline(CHAIN_X, query).value
@@ -119,7 +118,7 @@ def test_retrieval_pipeline(name: str) -> None:
     """
     casebase = {"exact": CHAIN_X, "partial": CHAIN_Y, "short": SHORT_Y}
     retriever = cbrkit.retrieve.Retriever(measure=ALIGNERS[name](node_measure=equality))
-    result = cbrkit.cycle.run_query(casebase, CHAIN_X, retriever)
+    result = cbrkit.cycle.run_query_sync(casebase, CHAIN_X, retriever)
 
     assert result.similarities["exact"].value == pytest.approx(1.0)
     assert result.ranking[0] == "exact"

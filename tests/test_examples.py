@@ -28,6 +28,6 @@ def test_cars_system(tmp_path: Path):
     pytest.importorskip("fastmcp")
     casebase = tmp_path / "cars.csv"
     shutil.copy("data/cars-1k.csv", casebase)
-    example("cars_system")(casebase)
+    example("cars_system")(casebase, "secret")
 
     assert (tmp_path / "cars.csv.cbrkit.json").exists()

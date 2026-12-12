@@ -1,16 +1,14 @@
-from collections.abc import Collection, Mapping
-from concurrent.futures import Executor
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Hashable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
-from .._phase import required
-from .._util import sorted_keys
+from .._util import partitions, sorted_keys
 from ..adapt import Adaptation
-from ..helpers import unbatchify
-from ..model import Category, Changes, Remove, Update, problem, solution
+from ..model import Category, Changes
+from ..parallel import Parallel
 from ..schema import PythonOnly, serializable
 from ..sim import Measure
-from ..typing import Casebase, Float
+from ..typing import Casebase, Float, Remove, Update, problem, solution
 from .review import Competence, Matrix, duplicates, pairwise
 
 __all__ = ["Maintainer"]
@@ -26,7 +24,7 @@ def _without[K](matrix: Matrix[K], removed: Collection[K]) -> Matrix[K]:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Maintainer[K, V]:
+class Maintainer[K = Any, V = Any]:
     """Plans the maintenance of a case base, outside the CBR cycle and without a query.
 
     Maintenance is its own activity beside the solving cycle
@@ -40,14 +38,13 @@ class Maintainer[K, V]:
     removing cases inconsistent with the cases that solve them,
     and removing cases that the competence of the case base does not need by footprint-utility deletion.
     When to maintain, periodically, on a condition such as the size of the case base, or ad hoc, is up to the caller.
-    It is a `cbrkit.model.Planner`, whose `plan` is pure and reviews the stored cases it is given,
-    `cbrkit.model.Changes.apply` writes the changes as one mutation of a storage,
+    Its `plan` is pure and reviews the stored cases it is given,
+    `cbrkit.model.apply` writes the changes as one mutation of a storage,
     and `cbrkit.model.replan` reads the storage, plans, writes, and plans again on a conflict.
-    It is the `maintain` section of a `cbrkit.spec.Config`, which fills in a missing measure.
+    It is the `maintain` section of a `cbrkit.spec.Config`.
 
     Args:
-        measure: Similarity of the problem of a case to that of another case as query, needed to compare cases,
-            the measure of the configuration in a `cbrkit.spec.Config` if None.
+        measure: Similarity of the problem of a case to that of another case as query.
         duplicate: Similarity in both directions from which a case duplicates another one, duplicates are kept if None.
         merge: Combines the first of a group of duplicates (the case) with a later one (the query),
             any adaptation of `cbrkit.adapt`, the later duplicates are removed as redundant if None.
@@ -58,28 +55,28 @@ class Maintainer[K, V]:
         solution_measure: Similarity of the solution of a case to that of another case,
             which enables the review of the consistency of the cases.
         consistency: Minimal consistency of a case, inconsistent cases are kept if None.
-        max_cases: Largest case base whose cases are compared pairwise.
-        executor: Runs chunks of pairs in parallel, such as a `ProcessPoolExecutor`,
-            `ThreadPoolExecutor` or `InterpreterPoolExecutor` that the caller owns,
-            in the current thread if None.
-        chunksize: Number of pairs per call of the measures, all pairs in one call
-            without an executor and one chunk per available CPU with one if None.
+        partition: The group of a case, only the cases of a group duplicate, solve, or contradict each other,
+            such as `lambda run: run.passed` to keep the runs that passed and those that failed on a task apart,
+            all cases form one group if None.
+            It is not serialized, so a `cbrkit.system.System` built from a configuration has none unless it is set on its maintainer.
+        max_cases: Largest group of cases that are compared pairwise.
+        parallel: Runs chunks of pairs in parallel, in the current thread by default.
 
     Examples:
         >>> import asyncio
         >>> from cbrkit.indexable import InMemory
         >>> from cbrkit.model import replan
         >>> from cbrkit.sim.numbers import Linear
-        >>> storage = InMemory({0: 1.0, 1: 1.05, 2: 9.0})
+        >>> storage = InMemory({0: 1.0, 1: 1.05, 2: 9.0}, key_type=int)
         >>> maintainer = Maintainer(measure=Linear(max_distance=10), duplicate=0.99, competence=0.5)
-        >>> changes = asyncio.run(replan(maintainer, storage))
+        >>> changes = asyncio.run(replan(maintainer.plan, storage))
         >>> [(change.op, change.key, change.rule) for change in changes.items]
         [('remove', 1, 'redundancy')]
         >>> dict(asyncio.run(storage.get_index()))
         {0: 1.0, 2: 9.0}
     """
 
-    measure: Measure[Any, Float] | None = None
+    measure: Measure[Any, Float]
     duplicate: float | None = None
     merge: Adaptation[V] | None = None
     competence: float | None = None
@@ -87,9 +84,9 @@ class Maintainer[K, V]:
     remove: frozenset[Category] = frozenset()
     solution_measure: Measure[Any, Float] | None = None
     consistency: float | None = None
+    partition: PythonOnly[Callable[[V], Hashable] | None] = None
     max_cases: int = 1000
-    executor: PythonOnly[Executor | None] = None
-    chunksize: PythonOnly[int | None] = None
+    parallel: PythonOnly[Parallel] = field(default_factory=Parallel)
 
     def __post_init__(self) -> None:
         if (
@@ -124,31 +121,30 @@ class Maintainer[K, V]:
             uses: How often the host used every case, which orders the removals by competence.
         """
         matrix = (
-            pairwise(
-                {key: problem(case) for key, case in stored.items()},
-                required(self.measure, "measure"),
-                self.max_cases,
-                self.executor,
-                self.chunksize,
-            )
-            if stored and (self.duplicate is not None or self.competence is not None)
+            {
+                key: row
+                for cases in partitions(stored, self.partition).values()
+                for key, row in pairwise(
+                    {key: problem(case) for key, case in cases.items()},
+                    self.measure,
+                    self.max_cases,
+                    self.parallel,
+                ).items()
+            }
+            if self.duplicate is not None or self.competence is not None
             else {}
         )
         updates, removals = self._duplicates(stored, matrix)
 
         if self.competence is None or not matrix:
-            return Changes(
-                items=[*updates, *removals],
-                expected=stored if self.duplicate is not None else None,
-            )
+            return Changes(items=(*updates, *removals))
 
         reviewed = Competence.build(matrix, self.competence, self.neighbors)
         consistency = (
             reviewed.consistency(
                 {key: solution(case) for key, case in stored.items()},
                 self.solution_measure,
-                self.executor,
-                self.chunksize,
+                self.parallel,
             )
             if self.solution_measure is not None
             else {}
@@ -162,16 +158,15 @@ class Maintainer[K, V]:
         )
 
         return Changes(
-            items=[*updates, *removals],
-            reviews=reviewed.reviews(uses, consistency),
-            expected=stored,
+            items=(*updates, *removals),
+            reviews=tuple(reviewed.reviews(uses, consistency)),
         )
 
     def _duplicates(
         self, stored: Casebase[K, V], matrix: Matrix[K]
     ) -> tuple[list[Update[K, V]], list[Remove[K]]]:
         """Merges the duplicates of every case into it if a merge is set, and removes them."""
-        merge = unbatchify(self.merge) if self.merge is not None else None
+        merge = self.merge
         updates: list[Update[K, V]] = []
         removals: list[Remove[K]] = []
 
@@ -198,7 +193,7 @@ class Maintainer[K, V]:
                         f" with a similarity of at least {self.duplicate} in both directions,"
                         " so they are merged into it.",
                         score=min(similarities.values()),
-                        related=others,
+                        related=tuple(others),
                     )
                 )
 
@@ -210,7 +205,7 @@ class Maintainer[K, V]:
                     f" at least {self.duplicate} in both directions, so it is "
                     + ("merged into it." if merge is not None else "redundant."),
                     score=value,
-                    related=[first],
+                    related=(first,),
                 )
                 for other, value in similarities.items()
             )
@@ -239,7 +234,7 @@ class Maintainer[K, V]:
                         reason=f"The case is solved by cases {solvers!r}, whose solutions are"
                         f" {consistency[key]:.3f} similar to its own on average, below {self.consistency}.",
                         score=consistency[key],
-                        related=solvers,
+                        related=tuple(solvers),
                     )
                 )
 
@@ -268,7 +263,7 @@ class Maintainer[K, V]:
                     rule="competence",
                     reason=f"The {category} case is solved by cases {solvers!r},"
                     " and every case it solves stays solved without it.",
-                    related=solvers,
+                    related=tuple(solvers),
                 )
             )
 

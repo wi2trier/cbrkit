@@ -4,6 +4,7 @@ from itertools import product
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 
 from cbrkit.sim.collections import TWED
 from cbrkit.sim.generic import Equality
@@ -135,10 +136,10 @@ def test_empty_sequences() -> None:
 
 def test_invalid_parameters() -> None:
     with pytest.raises(ValueError):
-        TWED(stiffness=-1.0)
+        TypeAdapter(TWED).validate_python({"stiffness": -1.0})
 
     with pytest.raises(ValueError):
-        TWED(penalty=-1.0)
+        TypeAdapter(TWED).validate_python({"penalty": -1.0})
 
 
 def test_normalized_similarity_scale() -> None:

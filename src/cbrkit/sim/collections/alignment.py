@@ -1,7 +1,7 @@
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import pairwise
-from typing import Annotated, Literal, override
+from typing import Annotated, Any, ClassVar, override
 
 import numpy as np
 from pydantic import Field
@@ -9,7 +9,7 @@ from pydantic import Field
 from ...helpers import batchify, dist2sim
 from ...model.similarity import Alignment, SequenceSim
 from ...schema import PythonOnly, serializable
-from ...typing import Float, SimFunc
+from ...typing import Float, PairFunc
 from .._nested import NestedMeasure
 from ._common import empty_mapping, similarity_matrix
 
@@ -43,8 +43,10 @@ def _drain[V](
     return tuple(mapping[::-1]), tuple(similarities[::-1])
 
 
-class BaseElasticSimFunc[V](SimFunc[Sequence[V] | np.ndarray, SequenceSim[V, float]]):
+class BaseElasticSimFunc[V](PairFunc[Sequence[V] | np.ndarray, SequenceSim[V, float]]):
     """Base class for the elastic measures, which align by minimizing a distance."""
+
+    value_type: ClassVar[Any] = Sequence[Any]
 
     __slots__ = ()
 
@@ -112,7 +114,6 @@ class DTW[V](BaseElasticSimFunc[V]):
 
     element_measure: NestedMeasure[V, Float] | None = None
     alignment: bool = False
-    kind: Literal["dtw"] = field(default="dtw", repr=False)
 
     def distances(
         self, case: Sequence[V] | np.ndarray, query: Sequence[V] | np.ndarray
@@ -266,7 +267,6 @@ class TWED[V](BaseElasticSimFunc[V]):
     penalty: Annotated[float, Field(ge=0)] = 1.0
     normalize: bool = False
     alignment: bool = False
-    kind: Literal["twed"] = field(default="twed", repr=False)
 
     def timestamps(self, seq: Sequence[V] | np.ndarray) -> np.ndarray:
         """Timestamps of the sequence, prefixed by the virtual sample at time zero."""
@@ -512,7 +512,7 @@ class TWED[V](BaseElasticSimFunc[V]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SmithWaterman[V](SimFunc[Sequence[V], SequenceSim[V, float]]):
+class SmithWaterman[V](PairFunc[Sequence[V], SequenceSim[V, float]]):
     """
     Smith-Waterman local alignment similarity function.
 
@@ -545,7 +545,6 @@ class SmithWaterman[V](SimFunc[Sequence[V], SequenceSim[V, float]]):
     deletion_penalty: float = -1.0
     insertion_penalty: float = -1.0
     alignment: bool = False
-    kind: Literal["smith_waterman"] = field(default="smith_waterman", repr=False)
 
     @override
     def __call__(self, case: Sequence[V], query: Sequence[V]) -> SequenceSim[V, float]:

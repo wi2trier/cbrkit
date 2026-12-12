@@ -1,15 +1,15 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Iterator, Mapping
-from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, override
+from dataclasses import dataclass
+from typing import Annotated, Any, override
 
 import numpy as np
 from pydantic import Field
 from scipy.optimize import linear_sum_assignment
 
-from ..._lazy import extra_hint
-from ..._util import sorted_keys
+from ..._lazy import EXTRAS
+from ..._util import sort_key
 from ...helpers import frozendict
 from ...model.graph import Graph
 from ...model.similarity import GraphSim
@@ -78,7 +78,7 @@ class BaseVF2[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC):
         induced: Whether the subgraphs have to be induced.
     """
 
-    max_iterations: Annotated[int, Field(ge=0)] | None = None
+    max_iterations: Annotated[int, Field(ge=1)] | None = None
     maximum_common_subgraph: bool = True
     induced: bool = False
 
@@ -170,25 +170,27 @@ class BaseVF2[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC):
                         )
                     )
 
-        # Backends may enumerate in hash order, so ties are broken by the mapping.
         graph_sims = [
-            self.similarity(case, query, node_mapping, sims)
-            for node_mapping in sorted(
-                node_mappings, key=lambda mapping: repr(sorted_keys(mapping.items()))
-            )
+            (self.similarity(case, query, node_mapping, sims), node_mapping)
+            for node_mapping in node_mappings
         ]
 
-        return max(
-            graph_sims,
-            key=lambda sim: sim.value,
-            default=GraphSim(
+        if not graph_sims:
+            return GraphSim(
                 value=0.0,
                 similarities=frozendict(),
                 mapping=frozendict(),
                 edge_similarities=frozendict(),
                 edge_mapping=frozendict(),
-            ),
-        )
+            )
+
+        best = max(sim.value for sim, _ in graph_sims)
+
+        # Backends may enumerate in hash order, so ties are broken by the mapping.
+        return min(
+            ((sim, mapping) for sim, mapping in graph_sims if sim.value == best),
+            key=lambda item: sorted(map(sort_key, item[1].items())),
+        )[0]
 
 
 @serializable
@@ -202,8 +204,7 @@ class VF2Rustworkx[K: Hashable, N, E, G](BaseVF2[K, N, E, G]):
     """
 
     id_order: bool = False
-    max_expansions: Annotated[int, Field(ge=0)] | None = None
-    kind: Literal["vf2_rustworkx"] = field(default="vf2_rustworkx", repr=False)
+    max_expansions: Annotated[int, Field(ge=1)] | None = None
 
     @override
     def isomorphisms(
@@ -213,10 +214,10 @@ class VF2Rustworkx[K: Hashable, N, E, G](BaseVF2[K, N, E, G]):
         node_matcher: ElementMatcher[N],
         edge_matcher: ElementMatcher[E],
     ) -> Iterator[Mapping[K, K]]:
-        with extra_hint("cbrkit.sim.graphs.VF2Rustworkx"):
+        with EXTRAS.hint("cbrkit.sim.graphs.VF2Rustworkx"):
             import rustworkx
 
-            from ...model.graph._rustworkx import to_rustworkx_with_lookup
+            from ...model.graph import to_rustworkx_with_lookup
 
         larger_graph, larger_lookup = to_rustworkx_with_lookup(larger)
         smaller_graph, smaller_lookup = to_rustworkx_with_lookup(smaller)
@@ -246,8 +247,6 @@ class VF2Rustworkx[K: Hashable, N, E, G](BaseVF2[K, N, E, G]):
 class VF2Networkx[K: Hashable, N, E, G](BaseVF2[K, N, E, G]):
     """Graph similarity using the VF2 algorithm via NetworkX."""
 
-    kind: Literal["vf2_networkx"] = field(default="vf2_networkx", repr=False)
-
     @override
     def isomorphisms(
         self,
@@ -256,10 +255,10 @@ class VF2Networkx[K: Hashable, N, E, G](BaseVF2[K, N, E, G]):
         node_matcher: ElementMatcher[N],
         edge_matcher: ElementMatcher[E],
     ) -> Iterator[Mapping[K, K]]:
-        with extra_hint("cbrkit.sim.graphs.VF2Networkx"):
+        with EXTRAS.hint("cbrkit.sim.graphs.VF2Networkx"):
             from networkx.algorithms.isomorphism import MultiDiGraphMatcher
 
-            from ...model.graph._networkx import to_networkx
+            from ...model.graph import to_networkx
 
         graph_matcher = MultiDiGraphMatcher(
             to_networkx(larger),

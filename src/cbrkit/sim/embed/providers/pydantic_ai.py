@@ -1,6 +1,5 @@
 """pydantic-ai embedding provider."""
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import batched, chain
@@ -9,7 +8,7 @@ from typing import override
 import numpy as np
 from pydantic_ai.embeddings import Embedder, EmbeddingSettings
 
-from ....helpers import bounded_gather
+from ....aio import gather
 from ....typing import EmbeddingFunc, NumpyArray
 from ..core import Asymmetric
 
@@ -27,7 +26,7 @@ class PydanticAI(Asymmetric, EmbeddingFunc[str, NumpyArray]):
         concurrency: Most requests at a time.
         settings: Passed to every request, such as `truncate`, `dimensions` or `extra_body`.
         max_input_tokens: Cuts longer texts client-side by counting their tokens with the model,
-            for providers that do not truncate themselves.
+            for providers that do not truncate themselves, unless they cannot count tokens.
             If None, the model's own limit if it reports one (OpenAI's 8192), else sent as they are.
     """
 
@@ -48,7 +47,9 @@ class PydanticAI(Asymmetric, EmbeddingFunc[str, NumpyArray]):
         limit = self.max_input_tokens or await self.embedder.max_input_tokens()
 
         if limit is not None:
-            values = await asyncio.gather(*(self._fit(text, limit) for text in values))
+            values = await gather(
+                lambda text: self._fit(text, limit), values, limit=self.concurrency
+            )
 
         async def embed(batch: Sequence[str]) -> list[NumpyArray]:
             res = await self.embedder.embed(
@@ -57,23 +58,26 @@ class PydanticAI(Asymmetric, EmbeddingFunc[str, NumpyArray]):
 
             return [np.array(x) for x in res.embeddings]
 
-        results = await bounded_gather(
-            batched(values, self.batch_size), embed, limit=self.concurrency
+        results = await gather(
+            embed, batched(values, self.batch_size), limit=self.concurrency
         )
 
         return list(chain.from_iterable(results))
 
     async def _fit(self, text: str, limit: int) -> str:
-        """The text cut until the model counts at most `limit` tokens of it."""
+        """The text cut until the model counts at most `limit` tokens of it, as it is if the model cannot count."""
         # a token covers at least one byte, so shorter texts fit uncounted
         if len(text.encode()) <= limit:
             return text
 
-        tokens = await self.embedder.count_tokens(text)
-
-        while tokens > limit:
-            text = text[: len(text) * limit // tokens]
+        try:
             tokens = await self.embedder.count_tokens(text)
+
+            while tokens > limit:
+                text = text[: len(text) * limit // tokens]
+                tokens = await self.embedder.count_tokens(text)
+        except NotImplementedError:
+            return text
 
         return text
 

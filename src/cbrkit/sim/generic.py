@@ -1,20 +1,26 @@
 import operator
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, override
+from typing import Any, override
 
 import numpy as np
 
 from .._util import fold
-from ..schema import Unit, serializable
-from ..typing import ColumnSimFunc, NumpyArray
+from ..schema import Derived, Unit, derive, serializable
+from ..typing import ColumnSimFunc, JsonEntry, NumpyArray
 
 __all__ = [
+    "MAX_OBSERVED",
     "Equality",
     "Static",
     "Table",
     "TypeEquality",
 ]
+
+type Lookup = dict[tuple[Hashable, Hashable], float]
+
+MAX_OBSERVED = 50
+"""Most distinct texts of an attribute compared for equality that `Equality.observe` lists."""
 
 
 @serializable
@@ -40,13 +46,13 @@ class Table(ColumnSimFunc[Hashable]):
     default: Unit | None = None
     symmetric: bool = True
     case_sensitive: bool = True
-    kind: Literal["table"] = field(default="table", repr=False)
-    _lookup: dict[tuple[Hashable, Hashable], float] = field(
-        init=False, repr=False, compare=False
-    )
+    _lookup: Derived[Lookup] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        lookup: dict[tuple[Hashable, Hashable], float] = {}
+        derive(self, _lookup=self._table())
+
+    def _table(self) -> Lookup:
+        lookup: Lookup = {}
 
         for case, query, value in self.entries:
             pair = (fold(case, self.case_sensitive), fold(query, self.case_sensitive))
@@ -55,7 +61,7 @@ class Table(ColumnSimFunc[Hashable]):
             if self.symmetric:
                 lookup[pair[1], pair[0]] = value
 
-        object.__setattr__(self, "_lookup", lookup)
+        return lookup
 
     @override
     def __call__(self, case: Hashable, query: Hashable) -> float:
@@ -100,7 +106,6 @@ class Equality(ColumnSimFunc[Any]):
 
     case_sensitive: bool = True
     normalize_whitespace: bool = False
-    kind: Literal["equality"] = field(default="equality", repr=False)
 
     def _normalize(self, value: Any) -> Any:
         if isinstance(value, str) and self.normalize_whitespace:
@@ -111,6 +116,24 @@ class Equality(ColumnSimFunc[Any]):
     @override
     def __call__(self, case: Any, query: Any) -> float:
         return 1.0 if self._normalize(case) == self._normalize(query) else 0.0
+
+    def observe(self, values: Iterable[Any], /) -> dict[str, JsonEntry] | None:
+        """The distinct observed texts as an enum, none if there are other values or more than `MAX_OBSERVED` of them."""
+        distinct: set[str] = set()
+
+        for value in values:
+            if value is None:
+                continue
+
+            if not isinstance(value, str):
+                return None
+
+            if value not in distinct and len(distinct) == MAX_OBSERVED:
+                return None
+
+            distinct.add(value)
+
+        return {"type": "string", "enum": sorted(distinct)} if distinct else None
 
     @override
     def columns(self, cases: Sequence[Any], queries: Sequence[Any]) -> NumpyArray:
@@ -135,8 +158,6 @@ class TypeEquality(ColumnSimFunc[Any]):
         >>> sim("a", 1)
         0.0
     """
-
-    kind: Literal["type_equality"] = field(default="type_equality", repr=False)
 
     @override
     def __call__(self, case: Any, query: Any) -> float:
@@ -169,7 +190,6 @@ class Static(ColumnSimFunc[Any]):
     """
 
     value: Unit
-    kind: Literal["static"] = field(default="static", repr=False)
 
     @override
     def __call__(self, case: Any, query: Any) -> float:

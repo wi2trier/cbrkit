@@ -4,14 +4,15 @@ import pytest
 
 import cbrkit
 from cbrkit.errors import Conflict
-from cbrkit.model import Add, Case, Changes, Remove, Update, replan
+from cbrkit.model import Changes, apply, replan
 from cbrkit.retain import Retainer
 from cbrkit.sim.numbers import Linear
+from cbrkit.typing import Add, Batch, Case, Patch, Remove, Update
 
 
 def test_retain_after_the_other_phases(medium_casebase, simple_query, sim_func_simple):
-    storage = cbrkit.indexable.InMemory(medium_casebase)
-    result = cbrkit.cycle.run_query(
+    storage = cbrkit.indexable.InMemory(medium_casebase, key_type=int)
+    result = cbrkit.cycle.run_query_sync(
         storage,
         simple_query,
         cbrkit.retrieve.Retriever(measure=sim_func_simple, limit=2),
@@ -23,41 +24,45 @@ def test_retain_after_the_other_phases(medium_casebase, simple_query, sim_func_s
             measure=sim_func_simple,
         ),
         cbrkit.revise.Reviser(measure=sim_func_simple),
-        Retainer(storage=storage, measure=sim_func_simple),
+    )
+    changes = asyncio.run(
+        replan(
+            Retainer(measure=sim_func_simple).plan,
+            storage,
+            [Batch(result.casebase, result.query)],
+        )
     )
 
-    assert [change.key for change in result.changes.items] == [3, 4]
-    assert result.ranking == (3, 4)
+    assert [change.key for change in changes.items] == [3, 4]
     assert len(asyncio.run(storage.get_index())) == 5
 
 
 def test_retain_merges_duplicates_and_is_replanned_on_conflicts():
-    storage = cbrkit.indexable.InMemory({0: 1.0, 1: 5.0})
+    storage = cbrkit.indexable.InMemory({0: 1.0, 1: 5.0}, key_type=int)
     retainer = Retainer(
-        storage=storage,
         measure=Linear(max_distance=10),
         duplicate=0.99,
         merge=cbrkit.adapt.numbers.Aggregate(),
     )
-    batches = [({"a": 1.05, "b": 1.0, "c": 9.0}, 1.0)]
-    changes = retainer.plan(asyncio.run(storage.get_index()), batches)
+    batches = [Batch({"a": 1.05, "b": 1.0, "c": 9.0}, 1.0)]
+    stored = asyncio.run(storage.get_index())
+    changes = retainer.plan(stored, batches)
 
     assert [(c.op, c.key) for c in changes.items] == [("update", 0), ("add", None)]
     assert isinstance(changes.items[0], Update)
     assert changes.items[0].value == pytest.approx(1.0125)
 
-    asyncio.run(storage.patch_index(upsert={2: 9.0}))
+    asyncio.run(storage.patch_index(Patch(upsert={2: 9.0}, expected=None)))
 
     with pytest.raises(Conflict):
-        asyncio.run(changes.apply(storage))
+        asyncio.run(apply(storage, changes, stored))
 
-    [(cases, similarities)] = asyncio.run(retainer(batches))
+    applied = asyncio.run(replan(retainer.plan, storage, batches))
 
-    assert [(s.op, s.rule) for s in similarities.values()] == [
+    assert [(c.op, c.rule) for c in applied.items] == [
         ("update", "duplicate"),
         ("update", "duplicate"),
     ]
-    assert dict(cases) == {0: pytest.approx(1.0125), 2: 9.0}
     assert dict(asyncio.run(storage.get_index())) == {
         0: pytest.approx(1.0125),
         1: 5.0,
@@ -66,8 +71,10 @@ def test_retain_merges_duplicates_and_is_replanned_on_conflicts():
 
 
 def test_retain_split_cases_by_their_problems():
-    storage = cbrkit.indexable.InMemory({0: Case(problem=1.0, solution="small")})
-    result = cbrkit.cycle.run_query(
+    storage = cbrkit.indexable.InMemory(
+        {0: Case(problem=1.0, solution="small")}, key_type=int
+    )
+    result = cbrkit.cycle.run_query_sync(
         storage,
         Case(problem=1.0),
         cbrkit.retrieve.Retriever(measure=Linear(max_distance=10), limit=1),
@@ -78,16 +85,24 @@ def test_retain_split_cases_by_their_problems():
             ),
             measure=Linear(max_distance=10),
         ),
-        Retainer(storage=storage, measure=Linear(max_distance=10), duplicate=1.0),
+    )
+    changes = asyncio.run(
+        replan(
+            Retainer(measure=Linear(max_distance=10), duplicate=1.0).plan,
+            storage,
+            [Batch(result.casebase, result.query)],
+        )
     )
 
-    assert result.changes.items == []
+    assert not changes.items
     assert asyncio.run(storage.get_index()) == {0: Case(problem=1.0, solution="small")}
 
 
 def test_maintenance_merges_duplicates_and_removes_by_competence():
     # 0, 1 and 2 solve each other, 3 is an outlier and 4 duplicates 0
-    storage = cbrkit.indexable.InMemory({0: 1.0, 1: 1.3, 2: 1.6, 3: 9.0, 4: 1.01})
+    storage = cbrkit.indexable.InMemory(
+        {0: 1.0, 1: 1.3, 2: 1.6, 3: 9.0, 4: 1.01}, key_type=int
+    )
     maintainer = cbrkit.maintain.Maintainer(
         measure=Linear(max_distance=10),
         duplicate=0.99,
@@ -106,7 +121,7 @@ def test_maintenance_merges_duplicates_and_removes_by_competence():
     ]
     assert {a.key: a.category for a in changes.reviews}[3] == "pivotal"
 
-    applied = asyncio.run(replan(maintainer, storage, uses={1: 5}))
+    applied = asyncio.run(replan(maintainer.plan, storage, uses={1: 5}))
 
     assert applied.applied
     assert dict(asyncio.run(storage.get_index())) == {0: 1.005, 3: 9.0}
@@ -157,25 +172,40 @@ def test_competence_categories_follow_smyth_and_keane():
 )
 def test_changes_refuse_changing_a_case_twice(second):
     changes = Changes[int, str](
-        items=[Update(key=0, value="a", rule="duplicate", reason=""), second]
+        items=(Update(key=0, value="a", rule="duplicate", reason=""), second)
     )
 
     with pytest.raises(ValueError, match="twice"):
-        asyncio.run(changes.apply(cbrkit.indexable.InMemory({0: "x"})))
+        asyncio.run(
+            apply(cbrkit.indexable.InMemory({0: "x"}, key_type=int), changes, None)
+        )
 
 
 def test_keyed_additions_insert_or_conflict():
-    storage = cbrkit.indexable.InMemory({0: "x"})
+    storage = cbrkit.indexable.InMemory({0: "x"}, key_type=int)
     changes = Changes[int, str](
-        items=[Add(key=5, value="y", reason=""), Add(value="z", reason="")]
+        items=(Add(key=5, value="y", reason=""), Add(value="z", reason=""))
     )
 
-    assert [change.key for change in asyncio.run(changes.apply(storage)).items] == [
+    assert [
+        change.key for change in asyncio.run(apply(storage, changes, None)).items
+    ] == [
         5,
         6,
     ]
 
     with pytest.raises(Conflict):
         asyncio.run(
-            Changes[int, str](items=[Add(key=0, value="y", reason="")]).apply(storage)
+            apply(
+                storage,
+                Changes[int, str](items=(Add(key=0, value="y", reason=""),)),
+                None,
+            )
         )
+
+
+def test_retain_deduplicates_within_a_run():
+    retainer = Retainer(measure=lambda case, query: float(case == query), duplicate=1.0)
+    changes = retainer.plan({}, [Batch({0: "a"}, "q"), Batch({0: "a", 1: "b"}, "q")])
+
+    assert [c.value for c in changes.items if isinstance(c, Add)] == ["a", "b"]

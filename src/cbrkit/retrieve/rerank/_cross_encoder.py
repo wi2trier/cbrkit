@@ -1,26 +1,13 @@
 """Cross-encoder rerank model of sentence-transformers."""
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
+import anyio.to_thread
 import sentence_transformers
 
-from ..._util import load_model
+from ...sim.embed.models import load_model
 from ...typing import RerankFunc
-
-
-def _predict(
-    model: sentence_transformers.CrossEncoder | str,
-    device: str | None,
-    pairs: list[tuple[str, str]],
-    /,
-    **kwargs: Any,
-) -> Any:
-    return load_model(sentence_transformers.CrossEncoder, model, device).predict(
-        pairs, **kwargs
-    )
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -31,8 +18,7 @@ class CrossEncoder(RerankFunc):
     markedly more accurate for re-ranking a retrieved candidate set than a
     bi-encoder that embeds query and documents independently.
     The weights of a model given by name are loaded on the first call,
-    once per process for every instance on the same device until `cbrkit.helpers.release`,
-    and the pairs are scored in a worker thread.
+    once per process for every instance on the same device until `cbrkit.sim.embed.models.release`.
     Every document is scored, since the model scores them independently, so the limit of a call is ignored.
 
     Args:
@@ -51,10 +37,12 @@ class CrossEncoder(RerankFunc):
     async def __call__(
         self, query: str, documents: Sequence[str], /, limit: int | None = None
     ) -> Mapping[int, float]:
-        scores = await asyncio.to_thread(
-            _predict,
-            self.model,
-            self.device,
+        return await anyio.to_thread.run_sync(self._score, query, documents)
+
+    def _score(self, query: str, documents: Sequence[str]) -> Mapping[int, float]:
+        scores = load_model(
+            sentence_transformers.CrossEncoder, self.model, self.device
+        ).predict(
             [(query, document) for document in documents],
             prompt=self.instruction,
             batch_size=self.batch_size,

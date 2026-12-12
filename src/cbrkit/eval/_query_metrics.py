@@ -1,34 +1,20 @@
-import itertools
-import logging
 import math
 import statistics
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from collections.abc import Mapping, Sequence
 
 import numpy as np
-from pydantic import Field
 
 from .._util import sim_map2ranking
-from ..schema import serializable
-from ..typing import EvalMetricFunc, Float, QueryCaseMatrix
+from ._types import QueryMetricFunc
 
 __all__ = [
-    "DEFAULT_METRICS",
-    "QUERY_METRICS",
-    "Metric",
-    "MetricName",
-    "QueryMetricFunc",
-    "ScoreMetricFunc",
     "average_precision",
     "completeness",
-    "compute",
-    "compute_score_metrics",
     "concordances",
     "correctness",
+    "dcg_metric",
     "f1",
-    "generate_metrics",
     "hit_rate",
     "hits",
     "kendall_tau",
@@ -37,57 +23,7 @@ __all__ = [
     "r_precision",
     "recall",
     "reciprocal_rank",
-    "similarities_to_qrels",
 ]
-
-logger = logging.getLogger(__name__)
-
-
-type ScoreMetricFunc = Callable[[Sequence[float], Sequence[float]], float]
-"""Compares the expected and the actual scores of the same cases, such as a correlation or an error."""
-
-
-def compute_score_metrics[Q, C](
-    expected: QueryCaseMatrix[Q, C, Float],
-    actual: QueryCaseMatrix[Q, C, Float],
-    metrics: Sequence[ScoreMetricFunc],
-    aggregation: Callable[[Sequence[float]], float] = statistics.fmean,
-) -> dict[ScoreMetricFunc, float]:
-    """Evaluate scores against expected scores, the counterpart of `compute` for scores instead of rankings.
-
-    Every metric receives the scores of the cases of a query that both matrices contain,
-    and its values over the shared queries are aggregated, NaN if there is none.
-
-    Args:
-        expected: Expected score of the cases for every query.
-        actual: Actual score of the cases for every query, such as their similarities.
-        metrics: Hashable functions of the expected and the actual scores, which key the results.
-        aggregation: Aggregates the values of a metric over the queries.
-
-    Examples:
-        >>> def error(expected, actual):
-        ...     return max(abs(x - y) for x, y in zip(expected, actual))
-        >>> compute_score_metrics({"q": {"a": 1.0, "b": 0.5}}, {"q": {"a": 0.75, "c": 0.0}}, [error])[error]
-        0.25
-    """
-    queries = expected.keys() & actual.keys()
-    values: dict[ScoreMetricFunc, float] = {}
-
-    for metric in metrics:
-        scores = []
-
-        for query in queries:
-            cases = sorted(expected[query].keys() & actual[query].keys(), key=str)
-            scores.append(
-                metric(
-                    [float(expected[query][case]) for case in cases],
-                    [float(actual[query][case]) for case in cases],
-                )
-            )
-
-        values[metric] = aggregation(scores) if scores else float("nan")
-
-    return values
 
 
 def concordances(
@@ -151,11 +87,6 @@ def concordances(
     )
 
     return concordant, int(np.sum(covered)) - concordant, pairs
-
-
-type QueryMetricFunc = Callable[
-    [Mapping[str, int], Mapping[str, float], int | None, int], float | None
-]
 
 
 def _relevant(qrel: Mapping[str, int], relevance_level: int) -> dict[str, int]:
@@ -354,7 +285,7 @@ def average_precision(
     return float(np.sum(precisions * hit_list)) / len(relevant)
 
 
-def _dcg_metric(burges: bool, normalized: bool) -> QueryMetricFunc:
+def dcg_metric(burges: bool, normalized: bool) -> QueryMetricFunc:
     """Build (n)DCG with graded gains rel / log2(rank + 1).
 
     Follows Järvelin and Kekäläinen, Cumulated gain-based evaluation of IR techniques, TOIS 2002.
@@ -493,249 +424,3 @@ def kendall_tau(
     )
 
     return None if math.isnan(tau) else tau
-
-
-type MetricName = Literal[
-    "hits",
-    "hit_rate",
-    "precision",
-    "recall",
-    "f1",
-    "r_precision",
-    "mrr",
-    "map",
-    "dcg",
-    "dcg_burges",
-    "ndcg",
-    "ndcg_burges",
-    "correctness",
-    "completeness",
-    "mean_score",
-    "kendall_tau",
-]
-"""Names of the built-in metrics, see `Metric`."""
-
-QUERY_METRICS: Mapping[MetricName, QueryMetricFunc] = {
-    "hits": hits,
-    "hit_rate": hit_rate,
-    "precision": precision,
-    "recall": recall,
-    "f1": f1,
-    "r_precision": r_precision,
-    "mrr": reciprocal_rank,
-    "map": average_precision,
-    "dcg": _dcg_metric(burges=False, normalized=False),
-    "dcg_burges": _dcg_metric(burges=True, normalized=False),
-    "ndcg": _dcg_metric(burges=False, normalized=True),
-    "ndcg_burges": _dcg_metric(burges=True, normalized=True),
-    "correctness": correctness,
-    "completeness": completeness,
-    "mean_score": mean_score,
-    "kendall_tau": kendall_tau,
-}
-
-
-@serializable
-@dataclass(slots=True, frozen=True, kw_only=True)
-class Metric(EvalMetricFunc):
-    """A built-in retrieval metric of one query, which `compute` aggregates over the queries.
-
-    It is undefined (None) for some queries, such as `kendall_tau` with fewer than two relevant cases.
-    Its text, such as `precision@5-l2`, names it in reports.
-
-    Args:
-        name: The metric.
-        k: Number of top-ranked cases that count, all if None.
-        relevance_level: Minimal relevance of a relevant case.
-
-    Examples:
-        >>> metric = Metric(name="ndcg", k=5, relevance_level=2)
-        >>> str(metric), str(Metric(name="precision"))
-        ('ndcg@5-l2', 'precision')
-        >>> metric({"a": 2, "b": 1}, {"a": 0.9, "b": 0.5})
-        1.0
-    """
-
-    name: MetricName
-    k: Annotated[int, Field(ge=1)] | None = None
-    relevance_level: int = 1
-    kind: Literal["metric"] = field(default="metric", repr=False)
-
-    @override
-    def __str__(self) -> str:
-        cutoff = "" if self.k is None else f"@{self.k}"
-        level = f"-l{self.relevance_level}" if self.relevance_level != 1 else ""
-
-        return f"{self.name}{cutoff}{level}"
-
-    @override
-    def __call__(
-        self, qrel: Mapping[str, int], run: Mapping[str, float], /
-    ) -> float | None:
-        return QUERY_METRICS[self.name](qrel, run, self.k, self.relevance_level)
-
-
-DEFAULT_METRICS: tuple[Metric, ...] = tuple(
-    Metric(name=name)
-    for name in (
-        "precision",
-        "recall",
-        "f1",
-        "map",
-        "ndcg",
-        "correctness",
-        "completeness",
-    )
-)
-"""The metrics that `compute` uses by default."""
-
-
-def compute[Q, C, S: Float](
-    qrels: QueryCaseMatrix[Q, C, int],
-    run: QueryCaseMatrix[Q, C, S],
-    metrics: Sequence[EvalMetricFunc] = DEFAULT_METRICS,
-    aggregation: Callable[[Sequence[float]], float] = statistics.fmean,
-) -> dict[EvalMetricFunc, float]:
-    """Evaluate retrieval results against relevance judgments.
-
-    Queries and cases are compared by their text, and queries missing in the qrels or the run are skipped.
-    The values of a metric over the queries for which it is defined are aggregated, NaN if there is none.
-
-    Args:
-        qrels: Relevance of the cases for every query, higher is more relevant.
-        run: Similarities of the retrieved cases for every query.
-        metrics: Metrics such as `Metric` or custom functions of the `cbrkit.typing.EvalMetricFunc` protocol.
-        aggregation: Aggregates the values of a metric over the queries.
-
-    Returns:
-        The value of every metric.
-
-    Examples:
-        >>> results = compute(
-        ...     qrels={"q": {"a": 2, "b": 1, "c": 0}},
-        ...     run={"q": {"a": 0.9, "c": 0.5, "b": 0.1}},
-        ...     metrics=[Metric(name="precision", k=2), Metric(name="recall"), Metric(name="ndcg", relevance_level=2)],
-        ... )
-        >>> {str(metric): value for metric, value in results.items()}
-        {'precision@2': 0.5, 'recall': 1.0, 'ndcg-l2': 1.0}
-    """
-    keys = qrels.keys() & run.keys()
-
-    if missing := sorted(str(key) for key in qrels.keys() - keys):
-        logger.warning(
-            "Ignoring the queries missing in the run: %s", ", ".join(missing)
-        )
-
-    if missing := sorted(str(key) for key in run.keys() - keys):
-        logger.warning(
-            "Ignoring the queries missing in the qrels: %s", ", ".join(missing)
-        )
-
-    pairs = [
-        (
-            {str(case): value for case, value in qrels[query].items()},
-            {str(case): float(value) for case, value in run[query].items()},
-        )
-        for query in keys
-    ]
-    values: dict[EvalMetricFunc, float] = {}
-
-    for metric in metrics:
-        scores = [
-            score
-            for qrel, ranked in pairs
-            if (score := metric(qrel, ranked)) is not None
-        ]
-        values[metric] = aggregation(scores) if scores else float("nan")
-
-    return values
-
-
-def generate_metrics(
-    names: Iterable[MetricName],
-    ks: Iterable[int | None] = (None,),
-    relevance_levels: Iterable[int] = (1,),
-) -> list[Metric]:
-    """Every combination of metric names, cutoffs, and relevance levels.
-
-    Args:
-        names: Names of the metrics.
-        ks: Numbers of top-ranked cases that count, None for all.
-        relevance_levels: Minimal relevance of a relevant case.
-
-    Examples:
-        >>> [str(metric) for metric in generate_metrics(["precision", "recall"], ks=[1, 5])]
-        ['precision@1', 'precision@5', 'recall@1', 'recall@5']
-    """
-    return [
-        Metric(name=name, k=k, relevance_level=level)
-        for name, k, level in itertools.product(names, ks, relevance_levels)
-    ]
-
-
-def similarities_to_qrels[Q, C, S: Float](
-    similarities: QueryCaseMatrix[Q, C, S],
-    max_qrel: int | None = None,
-    min_qrel: int = 1,
-    round_mode: Literal["floor", "ceil", "nearest"] = "nearest",
-    auto_scale: bool = True,
-) -> QueryCaseMatrix[Q, C, int]:
-    """Convert float similarity scores to integer relevance judgments.
-
-    Args:
-        similarities: Similarities of the cases for every query.
-        max_qrel: Largest relevance, which the most similar case gets,
-            the cases are ranked from `min_qrel` upwards by their order if None.
-        min_qrel: Smallest relevance.
-        round_mode: How scaled similarities are rounded to relevances.
-        auto_scale: Scale by the smallest and largest similarity instead of between 0 and 1.
-
-    Examples:
-        >>> similarities_to_qrels({"q": {"a": 0.9, "b": 0.2, "c": 0.5}})
-        {'q': {'b': 1, 'c': 2, 'a': 3}}
-        >>> similarities_to_qrels({"q": {"a": 0.9, "b": 0.2, "c": 0.5}}, max_qrel=2)
-        {'q': {'a': 2, 'b': 1, 'c': 1}}
-        >>> similarities_to_qrels({"q": {}}, max_qrel=2)
-        {'q': {}}
-    """
-    if max_qrel is None:
-        return {
-            query: {
-                case: rank
-                for rank, case in enumerate(
-                    reversed(sim_map2ranking(case_sims)),
-                    start=min_qrel,
-                )
-            }
-            for query, case_sims in similarities.items()
-        }
-
-    min_sim, max_sim = 0.0, 1.0
-
-    if auto_scale and (
-        values := [
-            float(sim) for sims in similarities.values() for sim in sims.values()
-        ]
-    ):
-        min_sim, max_sim = min(values), max(values)
-
-    def relevance(sim: S) -> int:
-        normalized = (
-            (float(sim) - min_sim) / (max_sim - min_sim) if max_sim != min_sim else 0.0
-        )
-        scaled = normalized * (max_qrel - min_qrel) + min_qrel
-
-        match round_mode:
-            case "floor":
-                return math.floor(scaled)
-            case "ceil":
-                return math.ceil(scaled)
-            case "nearest":
-                return math.floor(scaled + 0.5)
-            case _:
-                raise ValueError(f"Invalid rounding mode: {round_mode!r}")
-
-    return {
-        query: {case: relevance(sim) for case, sim in case_sims.items()}
-        for query, case_sims in similarities.items()
-    }

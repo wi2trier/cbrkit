@@ -1,10 +1,10 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import combinations
-from typing import Literal, override
+from typing import override
 
 from ...schema import Unit, serializable
-from ...typing import SimFunc
+from ...typing import PairFunc
 
 __all__ = [
     "SequenceCorrectness",
@@ -13,7 +13,7 @@ __all__ = [
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SequenceCorrectness[V](SimFunc[Sequence[V], float]):
+class SequenceCorrectness[V](PairFunc[Sequence[V], float]):
     """Similarity of two sequences by the order of their shared elements.
 
     Args:
@@ -26,9 +26,6 @@ class SequenceCorrectness[V](SimFunc[Sequence[V], float]):
     """
 
     worst_case_similarity: Unit = 0.0
-    kind: Literal["sequence_correctness"] = field(
-        default="sequence_correctness", repr=False
-    )
 
     @override
     def __call__(self, case: Sequence[V], query: Sequence[V]) -> float:

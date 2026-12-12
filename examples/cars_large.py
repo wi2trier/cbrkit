@@ -25,11 +25,11 @@ def main(rows: int, executor: Executor | None = None) -> Mapping[Any, Sequence[A
             },
             aggregator=cbrkit.sim.Aggregator(),
         ),
-        executor=executor,
+        parallel=cbrkit.parallel.Parallel(executor=executor),
         limit=5,
     )
 
-    result = cbrkit.cycle.run(casebase, queries, retriever)
+    result = cbrkit.cycle.run_sync(casebase, queries, retriever)
 
     return {query: entry.ranking for query, entry in result.items()}
 

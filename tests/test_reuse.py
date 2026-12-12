@@ -1,5 +1,12 @@
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
 from typing import Any
+
+import anyio
+import pytest
+from pydantic import JsonValue, TypeAdapter
 
 import cbrkit
 
@@ -44,7 +51,7 @@ def test_reuse_simple(car_query):
         ),
     )
 
-    result = cbrkit.cycle.run_query({"case": case}, car_query, reuse_func)
+    result = cbrkit.cycle.run_query_sync({"case": case}, car_query, reuse_func)
 
     assert result.casebase["case"] == {
         "price": 2000,
@@ -89,7 +96,7 @@ def test_reuse_custom(car_query):
         ),
     )
 
-    result = cbrkit.cycle.run_query({"case": case}, car_query, reuse_func)
+    result = cbrkit.cycle.run_query_sync({"case": case}, car_query, reuse_func)
 
     assert result.casebase["case"] == {
         "price": 2000,
@@ -143,7 +150,7 @@ def test_reuse_nested(cars_yaml_casebase):
         ),
     )
 
-    result = cbrkit.cycle.run_query(casebase, query, reuse_func)
+    result = cbrkit.cycle.run_query_sync(casebase, query, reuse_func)
 
     assert len(result.casebase) == len(casebase)
     assert result.casebase[0]["model"] == {
@@ -171,8 +178,83 @@ def test_reuse_does_not_mutate_casebase() -> None:
         measure=lambda x, y: 1.0,
     )
 
-    result = cbrkit.cycle.run_query(casebase, query, reuse_func)
+    result = cbrkit.cycle.run_query_sync(casebase, query, reuse_func)
 
     assert casebase["a"] == original
     assert casebase["a"]["model"] is not result.casebase["a"]["model"]
     assert result.casebase["a"] == {"price": 20.0, "model": {"make": "audi"}}
+
+
+def test_rewrite_validates_and_types_its_answers() -> None:
+    @dataclass(frozen=True)
+    class Inner:
+        n: int
+
+    @dataclass(frozen=True)
+    class Plan:
+        when: date
+        inner: Inner
+
+    requested: list[Any] = []
+
+    async def model[T](prompts: Sequence[str], response_type: type[T]) -> Sequence[T]:
+        requested.append(response_type)
+        answer = (
+            7 if response_type is int else {"when": "2026-01-02", "inner": {"n": 3}}
+        )
+
+        return [TypeAdapter(response_type).validate_python(answer) for _ in prompts]
+
+    partial = cbrkit.adapt.llm.Rewrite(
+        model=model, instructions="", attributes=["when", "inner"]
+    )
+    plan = Plan(when=date(2025, 1, 1), inner=Inner(1))
+
+    assert partial(plan, plan) == Plan(when=date(2026, 1, 2), inner=Inner(3))
+
+    with pytest.raises(TypeError):
+        cbrkit.adapt.llm.Rewrite(model=model, instructions="", attributes=["x"]).batch(
+            [("abc", "abc")]
+        )
+
+    assert requested == [dict[str, JsonValue]]
+
+    whole = cbrkit.adapt.llm.Rewrite(model=model, instructions="")
+
+    assert whole.batch([(1, 2), (3, 4)]) == [7, 7]
+    assert requested[1:] == [int]
+
+
+def test_rewrite_calls_the_model_one_group_at_a_time() -> None:
+    in_flight: list[type[Any]] = []
+    peaks: list[int] = []
+
+    async def model[T](prompts: Sequence[str], response_type: type[T]) -> Sequence[T]:
+        in_flight.append(response_type)
+        peaks.append(len(in_flight))
+        await anyio.sleep(0.01)
+        in_flight.remove(response_type)
+
+        return [response_type() for _ in prompts]
+
+    rewrite = cbrkit.adapt.llm.Rewrite(model=model, instructions="")
+
+    assert rewrite.batch([(1, 2), ("a", "b")]) == [0, ""]
+    assert peaks == [1, 1]
+
+
+def test_adaptations_validate_at_construction() -> None:
+    with pytest.raises(ValueError):
+        cbrkit.adapt.strings.RegexAdaptation(
+            case_pattern="(", query_pattern="a", replacement="b"
+        )
+
+    with pytest.raises(ValueError):
+        cbrkit.adapt.generic.Null(**json.loads('{"target": "x"}'))
+
+    regex = cbrkit.adapt.strings.RegexAdaptation(
+        case_pattern="a", query_pattern="b", replacement="c"
+    )
+
+    assert regex.endpos is None
+    assert regex("a", "b") == "c"

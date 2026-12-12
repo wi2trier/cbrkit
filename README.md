@@ -42,8 +42,8 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 - `cbrkit.adapt`: Adaptation functions that modify a case to suit a query, including a rewrite by a language model.
 - `cbrkit.retrieve`: Retrievers by similarity, BM25 or embeddings, grouped retrieval, rank fusion, and rerankers.
 - `cbrkit.reuse`, `cbrkit.revise`: Adapting and scoring retrieved cases, assessing and repairing solutions.
-- `cbrkit.retain`, `cbrkit.maintain`: Storing accepted solutions and maintaining the whole case base, planned as typed `Changes` with reasons.
-- `cbrkit.cycle`: Runs any sequence of retrievers, reusers, revisers, and retainers on one async engine.
+- `cbrkit.retain`, `cbrkit.maintain`: Storing accepted solutions and maintaining the whole case base, planned as typed `Changes` with reasons that `cbrkit.model.apply` and `cbrkit.model.replan` write to a storage.
+- `cbrkit.cycle`: Runs any sequence of retrievers, reusers, and revisers on one async engine.
 - `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, LanceDB, pgvector, SQLite, zvec), the SQL ones with a required `scope` of the rows they reach, which `narrow` restricts further and `Unscoped.TABLE` lifts for an indexer.
 - `cbrkit.spec`: Declarative, serializable specifications of the measure and the phases of a case base, inferred by heuristics and refined by a language model.
 - `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP.
@@ -105,23 +105,57 @@ The other phases follow the same protocol, so `cbrkit.cycle.run_query_sync(stora
 `run_query_sync` is `cbrkit.aio.run_sync` around `run_query`, the engine that applications with an event loop await.
 Effects are asynchronous and pure functions are synchronous: every function of the cycle and every embedding, generation, and rerank function is a coroutine function that the engine awaits, while measures and adaptations are plain functions that the pure phases run in a worker thread, from which measures that embed or generate wait for their models with `cbrkit.aio.run_sync` (see `cbrkit.aio`).
 Retrieved cases solve other problems, so a reuser adapts them to the query and proposes the best solution, or as many as its `limit` keeps.
-A retainer stores the solutions that reach it in its storage as one mutation, planned again if the storage changed in between, and the result holds the changes with their reasons:
+A retainer plans the changes that store the solutions of a run, and `cbrkit.model.replan` applies them to a storage as one mutation, planned again if the storage changed in between, and returns the changes with their reasons:
 
 ```pycon
->>> storage = cbrkit.indexable.InMemory(casebase)
+>>> storage = cbrkit.indexable.InMemory(casebase, key_type=int)
 >>> reuser = cbrkit.reuse.Reuser(adaptation=lambda case, query: {**case, **query}, measure=measure)
->>> retainer = cbrkit.retain.Retainer(storage=storage, measure=measure)
->>> result = cbrkit.cycle.run_query(storage, query, retriever, reuser, retainer)
->>> [(change.op, change.key) for change in result.changes.items]
+>>> retainer = cbrkit.retain.Retainer(measure=measure)
+>>> result = cbrkit.cycle.run_query_sync(storage, query, retriever, reuser)
+>>> batch = cbrkit.typing.Batch(result.casebase, result.query)
+>>> changes = cbrkit.aio.run_sync(cbrkit.model.replan(retainer.plan, storage, [batch]))
+>>> [(change.op, change.key) for change in changes.items]
 [('add', 999)]
 
 ```
 
-Maintenance reviews the whole case base outside the cycle and plans its changes purely, which `cbrkit.model.replan(maintainer, storage)` applies (see `cbrkit.maintain`).
+Maintenance reviews the whole case base outside the cycle and plans its changes purely, which `cbrkit.model.replan(maintainer.plan, storage)` applies (see `cbrkit.maintain`).
+Storages apply a `cbrkit.typing.Patch` as one mutation, and `cbrkit.indexable` exports the helpers that plan it for storages of your own.
 
 Cases and queries are always of the same type, and any value is its own problem and solution.
 `cbrkit.typing.Case` splits a case into a problem and a solution, and a query into a problem without a solution:
 retrievers and retainers compare the problems, reusers reuse the adapted solution for the problem of the query, and revisers assess the whole case.
+
+## Quickstart: Processes as Cases
+
+A BPMN 2.0 process is a case like any other (`bpmn` extra): a folder of `.bpmn` files is a case base of graphs (`cbrkit.io`), and `cbrkit.spec.infer` configures the similarity for it.
+The graph keeps what a process means: element types in the BPMN hierarchy, names, lanes and pools, the kinds of event definitions (`event`, a tuple such as `("message", "timer")`), the `agent` of a task, gateway kinds and directions, loop characteristics, and the conditions and direction of the sequence flows.
+`cbrkit.sim.graphs.bpmn.measure` compares them: events map only to events, activities to activities, and gateways to gateways (`SameBpmnFamily`), `QAP` maps processes of up to about ten activities exactly and `LAP` larger ones approximately, which bounds the cost of every comparison (`bpmn.MAX_PAIRS`), so a flow only matches a flow of the same direction between mapped elements, and the condition of a flow, the event kinds, and the agents weigh in:
+
+```pycon
+>>> from cbrkit.model.graph import BpmnGraph, from_bpmn, parse_bpmn
+>>> from cbrkit.sim.graphs import bpmn
+>>> def process(event: str, agent: str, condition: str) -> BpmnGraph:
+...     return from_bpmn(parse_bpmn(f"""
+...         <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">
+...           <process id="p">
+...             <startEvent id="s">{event}</startEvent>
+...             <task id="t" name="Check order" agent="{agent}"/>
+...             <endEvent id="e"/>
+...             <sequenceFlow id="f1" sourceRef="s" targetRef="t"/>
+...             <sequenceFlow id="f2" sourceRef="t" targetRef="e"><conditionExpression>{condition}</conditionExpression></sequenceFlow>
+...           </process>
+...         </definitions>"""))
+>>> timer, message = "<timerEventDefinition/>", "<messageEventDefinition/>"
+>>> processes = {"timer": process(timer, "checker", "ok"), "message": process(message, "checker", "ok"), "other": process(message, "reviewer", "failed")}
+>>> wanted = process(timer, "checker", "ok")
+>>> ranked = cbrkit.cycle.run_query_sync(processes, wanted, cbrkit.retrieve.Retriever(measure=bpmn.measure()))
+>>> ranked.ranking
+('timer', 'message', 'other')
+
+```
+
+`cbrkit.model.graph.bpmn_document` and `render_bpmn` write a retrieved graph back as BPMN XML, so a case is also an executable process, which [exar](https://github.com/wi2trier/exar) runs, checks for conformance, and retains.
 
 ## Quickstart: Specification and Command Line
 
@@ -133,9 +167,9 @@ retrievers and retainers compare the problems, reusers reuse the adapted solutio
 >>> config = spec.infer(cbrkit.io.load("data/cars-1k.csv", source), source)
 >>> config.measure.attributes["price"]
 Linear(max_distance=12808.8, min_distance=0.0)
->>> cbrkit.cycle.run_query(casebase, query, config.phase(config.retrieve)).ranking[:3]
+>>> cbrkit.cycle.run_query_sync(casebase, query, config.retrieve).ranking[:3]
 (990, 526, 496)
->>> cbrkit.cycle.run_query(casebase, query, *config.steps()).ranking
+>>> cbrkit.cycle.run_query_sync(casebase, query, config.retrieve, config.reuse).ranking
 (990,)
 
 ```

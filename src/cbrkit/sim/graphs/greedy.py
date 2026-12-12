@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Hashable
-from dataclasses import dataclass, field
-from typing import Literal, override
+from dataclasses import dataclass
+from typing import override
 
 from ..._util import sorted_keys
 from ...model.graph import (
@@ -21,8 +21,6 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Greedy[K: Hashable, N, E, G](SearchGraphSimFunc[K, N, E, G]):
     """Performs a Greedy search as described by [Dijkman et al. (2009)](https://doi.org/10.1007/978-3-642-03848-8_5)."""
-
-    kind: Literal["greedy"] = field(default="greedy", repr=False)
 
     @override
     def search(

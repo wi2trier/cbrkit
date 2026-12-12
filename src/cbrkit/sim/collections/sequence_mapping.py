@@ -1,12 +1,12 @@
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Literal, override
+from dataclasses import dataclass
+from typing import override
 
 from ...helpers import batchify
 from ...model.similarity import SequenceSim
 from ...schema import serializable
-from ...typing import Float, SimFunc
+from ...typing import Float, PairFunc
 from .._nested import NestedMeasure
 from ._common import empty_mapping
 
@@ -59,7 +59,7 @@ class Weight:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SequenceMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, S]]):
+class SequenceMapping[V, S: Float](PairFunc[Sequence[V], SequenceSim[V, S]]):
     """Compares two sequences position by position, sliding the shorter one across the longer one.
 
     Every window of the longer sequence is compared with the shorter one element by element,
@@ -85,7 +85,6 @@ class SequenceMapping[V, S: Float](SimFunc[Sequence[V], SequenceSim[V, S]]):
     element_measure: NestedMeasure[V, S]
     exact: bool = False
     weights: Sequence[Weight] | None = None
-    kind: Literal["sequence_mapping"] = field(default="sequence_mapping", repr=False)
 
     def aggregate(self, similarities: Sequence[S]) -> float:
         """Mean of the local similarities, weighted by `weights` if any of them applies."""

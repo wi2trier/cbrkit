@@ -5,26 +5,32 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx2
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ...typing import RerankFunc
 
 
 class _RerankRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     model: str
     query: str
-    documents: list[str]
+    documents: Sequence[str]
     top_n: int | None = None
     instruction: str | None = None
 
 
 class _RerankResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     index: int
     relevance_score: float
 
 
 class _RerankResponse(BaseModel):
-    results: list[_RerankResult]
+    model_config = ConfigDict(frozen=True)
+
+    results: Sequence[_RerankResult]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

@@ -7,15 +7,13 @@ import pytest
 
 import cbrkit
 
-JSON = cbrkit.io.Source(format="json")
+JSON = cbrkit.io.Source(format="json", key_type="str")
 
 type Graph[N] = cbrkit.model.graph.Graph[str, N, None, None]
 
 ALGORITHMS: dict[
     str,
-    Callable[
-        ..., cbrkit.typing.AnySimFunc[Graph[str | int], cbrkit.model.GraphSim[str]]
-    ],
+    Callable[..., cbrkit.typing.PairFunc[Graph[str | int], cbrkit.model.GraphSim[str]]],
 ] = {
     "astar1": partial(
         cbrkit.sim.graphs.Astar,
@@ -49,11 +47,11 @@ ALGORITHMS: dict[
 }
 
 
-@dataclass
+@dataclass(slots=True, frozen=True)
 class Setup[N]:
     casebase: cbrkit.typing.Casebase[str, Graph[N]]
     query: Graph[N]
-    node_measure: cbrkit.typing.AnySimFunc[N, cbrkit.typing.Float]
+    node_measure: cbrkit.typing.PairFunc[N, cbrkit.typing.Float]
     node_matcher: cbrkit.sim.graphs.ElementMatcher[N]
     baseline: cbrkit.typing.Casebase[str, Any]
 
@@ -97,7 +95,7 @@ def test_v1(setup_v1, algorithm) -> None:
             node_matcher=setup_v1.node_matcher,
         )
     )
-    result = cbrkit.cycle.run_query(
+    result = cbrkit.cycle.run_query_sync(
         setup_v1.casebase,
         setup_v1.query,
         retriever,
@@ -144,7 +142,7 @@ def test_v2(setup_v2, algorithm):
             node_matcher=setup_v2.node_matcher,
         )
     )
-    result = cbrkit.cycle.run_query(
+    result = cbrkit.cycle.run_query_sync(
         setup_v2.casebase,
         setup_v2.query,
         retriever,
@@ -226,3 +224,36 @@ def test_bpmn_loader_rejects_entities() -> None:
 
     with pytest.raises(ValueError, match="Document type"):
         cbrkit.model.graph.parse_bpmn(document)
+
+
+def test_graph_rejects_dangling_edges() -> None:
+    node = cbrkit.model.graph.Node(key="a", value=1)
+    ghost = cbrkit.model.graph.Node(key="b", value=2)
+    edge = cbrkit.model.graph.Edge(key="e", value=None, source=node, target=ghost)
+
+    with pytest.raises(ValueError, match="Edge 'e' references unknown node 'b'"):
+        cbrkit.model.graph.Graph.build([node], [edge], None)
+
+
+def test_qap_maps_every_case_of_a_query_with_one_method() -> None:
+    def chain(size: int) -> Any:
+        return cbrkit.model.graph.from_dict(
+            {
+                "nodes": {str(i): "a" for i in range(size)},
+                "edges": {
+                    f"e{i}": {"source": str(i), "target": str(i + 1), "value": None}
+                    for i in range(size - 1)
+                },
+                "value": None,
+            }
+        )
+
+    query = chain(3)
+    measure = cbrkit.sim.graphs.QAP(
+        node_measure=cbrkit.sim.generic.Equality(), max_pairs=20
+    )
+    small, large = measure.batch([(chain(3), query), (chain(6), query)])
+
+    # the small case alone is mapped exactly, but the large one moves its query to LAP
+    assert measure(chain(3), query).exact
+    assert not small.exact and not large.exact

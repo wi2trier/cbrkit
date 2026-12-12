@@ -1,35 +1,82 @@
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Literal, override
+from abc import ABC
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Annotated, Any, override
 
 import numpy as np
+import numpy.typing as npt
 import scipy
 from pydantic import Field
 
 from ..schema import serializable
-from ..typing import ColumnSimFunc, NumpyArray
+from ..typing import ColumnSimFunc, JsonEntry, NumpyArray
 
 type Number = float | int
+type Numbers = npt.NDArray[np.number]
 
 __all__ = ["Exponential", "Linear", "LinearInterval", "Sigmoid", "Threshold"]
 
 
+def _array(values: Sequence[Number]) -> Numbers:
+    """The numbers as an array, where `bool` counts as `int` and big integers stay exact.
+
+    Raises:
+        TypeError: If a value is not a number, such as a string, a `Decimal` or None, like the scalar measures.
+    """
+    array = np.asarray(values)
+    kind = array.dtype.kind
+
+    if kind == "b":
+        return array.astype(np.int64)
+
+    if kind in "iuf" or (
+        kind == "O" and all(isinstance(value, int | float) for value in values)
+    ):
+        return array
+
+    raise TypeError(f"Expected numbers, got {array.dtype}")
+
+
 def _arrays(
     cases: Sequence[Number], queries: Sequence[Number]
-) -> tuple[NumpyArray, NumpyArray]:
-    return np.asarray(cases, dtype=np.float64), np.asarray(queries, dtype=np.float64)
+) -> tuple[Numbers, Numbers]:
+    return _array(cases), _array(queries)
+
+
+def _distance(x: Numbers, y: Numbers) -> NumpyArray:
+    """The absolute differences, computed exactly for integers."""
+    if x.dtype.kind in "iu" and y.dtype.kind in "iu":
+        return np.abs(x.astype(object) - y.astype(object)).astype(np.float64)
+
+    return np.abs(x - y).astype(np.float64)
 
 
 def _distances(cases: Sequence[Number], queries: Sequence[Number]) -> NumpyArray:
-    x, y = _arrays(cases, queries)
+    return _distance(*_arrays(cases, queries))
 
-    return np.abs(x - y)
+
+class _Numeric(ColumnSimFunc[Number], ABC):
+    """The base of the numeric measures, which tell the range of the numbers they were observed on."""
+
+    __slots__ = ()
+
+    def observe(self, values: Iterable[Any], /) -> dict[str, JsonEntry] | None:
+        """The smallest and largest of the observed numbers as examples."""
+        numbers = [value for value in values if value is not None]
+
+        if numbers and all(
+            isinstance(value, int | float) and not isinstance(value, bool)
+            for value in numbers
+        ):
+            return {"type": "number", "examples": [min(numbers), max(numbers)]}
+
+        return None
 
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class LinearInterval(ColumnSimFunc[Number]):
+class LinearInterval(_Numeric):
     """Linear similarity function based on the distance between two values within a range.
 
     Args:
@@ -44,7 +91,6 @@ class LinearInterval(ColumnSimFunc[Number]):
 
     lower: float
     upper: float
-    kind: Literal["linear_interval"] = field(default="linear_interval", repr=False)
 
     def __post_init__(self) -> None:
         if self.upper < self.lower:
@@ -73,17 +119,17 @@ class LinearInterval(ColumnSimFunc[Number]):
             & (x <= self.upper)
             & (y >= self.lower)
             & (y <= self.upper)
-        )
+        ).astype(np.bool_)
 
         if self.upper == self.lower:
             return inside.astype(np.float64)
 
-        return np.where(inside, 1.0 - np.abs(x - y) / (self.upper - self.lower), 0.0)
+        return np.where(inside, 1.0 - _distance(x, y) / (self.upper - self.lower), 0.0)
 
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Linear(ColumnSimFunc[Number]):
+class Linear(_Numeric):
     """Linear similarity function based on the distance between two values.
 
     Args:
@@ -100,7 +146,6 @@ class Linear(ColumnSimFunc[Number]):
 
     max_distance: Annotated[float, Field(gt=0)]
     min_distance: Annotated[float, Field(ge=0)] = 0.0
-    kind: Literal["linear"] = field(default="linear", repr=False)
 
     def __post_init__(self) -> None:
         if self.max_distance < self.min_distance:
@@ -134,7 +179,7 @@ class Linear(ColumnSimFunc[Number]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Threshold(ColumnSimFunc[Number]):
+class Threshold(_Numeric):
     """Threshold similarity function.
 
     Args:
@@ -151,7 +196,6 @@ class Threshold(ColumnSimFunc[Number]):
     """
 
     value: Annotated[float, Field(ge=0)]
-    kind: Literal["threshold"] = field(default="threshold", repr=False)
 
     @override
     def __call__(self, case: Number, query: Number) -> float:
@@ -164,7 +208,7 @@ class Threshold(ColumnSimFunc[Number]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Exponential(ColumnSimFunc[Number]):
+class Exponential(_Numeric):
     """Exponential similarity function.
 
     Args:
@@ -179,7 +223,6 @@ class Exponential(ColumnSimFunc[Number]):
     """
 
     alpha: Annotated[float, Field(ge=0)] = 1.0
-    kind: Literal["exponential"] = field(default="exponential", repr=False)
 
     @override
     def __call__(self, case: Number, query: Number) -> float:
@@ -192,7 +235,7 @@ class Exponential(ColumnSimFunc[Number]):
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Sigmoid(ColumnSimFunc[Number]):
+class Sigmoid(_Numeric):
     """Sigmoid similarity function.
 
     Args:
@@ -211,7 +254,6 @@ class Sigmoid(ColumnSimFunc[Number]):
 
     alpha: Annotated[float, Field(gt=0)] = 1.0
     theta: Annotated[float, Field(ge=0)] = 1.0
-    kind: Literal["sigmoid"] = field(default="sigmoid", repr=False)
 
     @override
     def __call__(self, case: Number, query: Number) -> float:
