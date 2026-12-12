@@ -1,22 +1,26 @@
 """The package layers rule out import cycles by construction.
 
-A module may only import from its own unit or from units of lower layers,
+A module may only import from its own unit or from units of lower layers at its top level,
 so sim and retrieve for instance never depend on the storage backends of indexable.
-The contracts of `cbrkit.typing` form the lowest layer and depend on the standard library and numpy only.
+Imports inside functions run on first use and cannot form an import cycle, so they are exempt.
+The vendored `cbrkit._shared` forms the lowest layer,
+and the contracts of `cbrkit.typing` above it depend on the standard library, numpy, and its change records only.
 """
 
 import ast
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import cbrkit
 
 LAYERS: tuple[frozenset[str], ...] = (
+    frozenset({"_shared"}),
     frozenset({"errors", "typing"}),
+    frozenset({"_util", "_patch", "aio"}),
     frozenset({"_lazy", "schema"}),
-    frozenset({"_util"}),
-    frozenset({"helpers"}),
-    frozenset({"model"}),
+    frozenset({"helpers", "limits"}),
+    frozenset({"model", "parallel"}),
     frozenset({"io"}),
     frozenset({"sim"}),
     frozenset({"_phase", "adapt"}),
@@ -39,13 +43,21 @@ def unit(module: list[str]) -> str:
     return module[1] if len(module) > 1 else "__init__"
 
 
+def _module_nodes(tree: ast.AST) -> Iterator[ast.AST]:
+    """The nodes of a module outside of its functions."""
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield node
+            yield from _module_nodes(node)
+
+
 def imports(path: Path) -> set[str]:
     """The cbrkit units a module imports."""
     parts = ["cbrkit", *path.relative_to(ROOT).with_suffix("").parts]
     package = parts[:-1]
     units: set[str] = set()
 
-    for node in ast.walk(ast.parse(path.read_text())):
+    for node in _module_nodes(ast.parse(path.read_text())):
         if isinstance(node, ast.Import):
             targets = [alias.name.split(".") for alias in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level:
@@ -78,21 +90,27 @@ def test_imports_point_down_the_layers() -> None:
     assert violations == []
 
 
-def test_typing_depends_on_the_standard_library_and_numpy_only() -> None:
-    tree = ast.parse((ROOT / "typing.py").read_text())
-    modules = {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    } | {
-        "." * node.level + (node.module or "")
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-    }
+def test_typing_depends_on_the_standard_library_numpy_and_shared_changes_only() -> None:
+    def external(path: Path) -> set[str]:
+        """The modules outside the standard library, numpy, and anyio that a module imports."""
+        tree = ast.parse(path.read_text())
+        modules = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        } | {
+            "." * node.level + (node.module or "")
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+        }
 
-    assert {
-        module
-        for module in modules
-        if module.split(".")[0] not in sys.stdlib_module_names | {"numpy"}
-    } == set()
+        return {
+            module
+            for module in modules
+            if module.split(".")[0] not in sys.stdlib_module_names | {"numpy", "anyio"}
+        }
+
+    assert external(ROOT / "typing.py") == {"._shared.changes"}
+    assert external(ROOT / "_shared" / "aio.py") == set()
+    assert external(ROOT / "_shared" / "changes.py") == set()

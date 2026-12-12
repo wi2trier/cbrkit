@@ -3,22 +3,22 @@
 import asyncio
 import dataclasses
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any
 
 import numpy as np
-import orjson
 import pytest
 from pydantic import TypeAdapter, ValidationError
-from pydantic_core import PydanticSerializationError
+from pydantic_core import PydanticSerializationError, to_json
 
 import cbrkit
 from cbrkit import spec
-from cbrkit.schema import Family, extend, serializable
-from cbrkit.sim import AttributeValue, Measure
-from cbrkit.sim.embed import Embedding
-from cbrkit.typing import NumpyArray
+from cbrkit._shared.family import resolve
+from cbrkit.schema import Family, extend, serializable, using
+from cbrkit.sim import MEASURES, AttributeValue, Measure
+from cbrkit.sim.embed import Embedder, Embedding
+from cbrkit.typing import NumpyArray, Patch
 
 MEASURE = TypeAdapter[Measure[Any, Any]](Measure[Any, Any])
 
@@ -68,7 +68,7 @@ def test_records_round_trip(tmp_path):
             (4, "diesel", None),
         ]
     ]
-    path.write_bytes(b"\n".join(orjson.dumps(row) for row in rows))
+    path.write_bytes(b"\n".join(to_json(row) for row in rows))
     source = cbrkit.io.detect(path).model_copy(update={"key_column": "id"})
     casebase = cbrkit.io.load(path, source)
     config = spec.infer(casebase, source)
@@ -89,7 +89,8 @@ def test_records_round_trip(tmp_path):
     assert spec.dumps(spec.read(sidecar)) == sidecar.read_text()
 
     query = {"price": 110, "fuel": "Petrol", "built": date(2020, 2, 1)}
-    result = cbrkit.cycle.run_query(casebase, query, *config.steps())
+    assert config.reuse is not None
+    result = cbrkit.cycle.run_query_sync(casebase, query, config.retrieve, config.reuse)
     best = result.ranking[0]
     explanation = cbrkit.sim.explain(
         casebase[best], query, result.similarities[best], config.measure
@@ -112,12 +113,15 @@ def test_embedders_are_bound_by_name():
 
     assert isinstance(loaded.measure, AttributeValue)
     assert isinstance(bound, AttributeValue)
-    assert isinstance(loaded.measure.attributes["text"], Embedding)
+    unbound = loaded.measure.attributes["text"]
     embedding = bound.attributes["text"]
+    assert isinstance(unbound, Embedding)
     assert isinstance(embedding, Embedding)
-    assert loaded.measure.attributes["text"].embedder.func is None
+    assert isinstance(unbound.embedder, Embedder)
+    assert isinstance(embedding.embedder, Embedder)
+    assert unbound.embedder.func is None
     assert embedding.embedder.func is embed
-    assert float(bound([(texts[0], texts[1])])[0]) < 1.0
+    assert float(bound(texts[0], texts[1])) < 1.0
 
 
 def test_merge_keeps_decisions_and_marks_absent():
@@ -131,8 +135,10 @@ def test_merge_keeps_decisions_and_marks_absent():
             "measure": dataclasses.replace(
                 measure, attributes={**measure.attributes, "a": user}
             ),
-            "provenance": old.provenance
-            | {"/attributes/a": spec.Provenance(source="user", reason="tolerance")},
+            "provenance": {
+                **old.provenance,
+                "/attributes/a": spec.Provenance(source="user", reason="tolerance"),
+            },
         }
     )
     cases = {1: {"a": "text", "c": {"d": 1, "e": True}, "f": 2.0}}
@@ -170,13 +176,13 @@ def test_bpmn_graphs(tmp_path):
     casebase = cbrkit.io.load(tmp_path, source)
     config = spec.infer(casebase, source)
     graph = config.measure
-    assert isinstance(graph, cbrkit.sim.graphs.LAP)
+    assert isinstance(graph, cbrkit.sim.graphs.QAP)
     table = graph.node_measure
     assert isinstance(table, cbrkit.sim.AttributeTable)
     node = kinds(table.fallback)
 
     assert list(casebase) == ["a.bpmn", "b/c.bpmn"]
-    assert isinstance(graph.node_matcher, cbrkit.sim.graphs.AnyElement)
+    assert isinstance(graph.node_matcher, cbrkit.sim.graphs.SameBpmnFamily)
     assert node["type"][0] == "taxonomy" and node["process"][1] == 0
 
     query = cbrkit.model.graph.from_bpmn(
@@ -184,13 +190,84 @@ def test_bpmn_graphs(tmp_path):
             bpmn([("startEvent", "Start"), ("task", "check order")])
         )
     )
-    result = cbrkit.cycle.run_query(casebase, query, *config.steps())
+    assert config.reuse is not None
+    result = cbrkit.cycle.run_query_sync(casebase, query, config.retrieve, config.reuse)
     explanation = cbrkit.sim.explain(
         casebase["a.bpmn"], query, result.similarities["a.bpmn"], config.measure
     )
 
     assert result.ranking[0] == "a.bpmn"
     assert explanation.graph is not None and explanation.graph.node_coverage == 1.0
+
+
+def test_identical_bpmn_graphs_score_one_without_names_or_conditions():
+    pytest.importorskip("xsdata")
+    document = (
+        '<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p">'
+        '<startEvent id="s"/><exclusiveGateway id="g"/><endEvent id="e"/>'
+        '<sequenceFlow id="f" sourceRef="s" targetRef="g"/>'
+        '<sequenceFlow id="h" sourceRef="g" targetRef="e">'
+        "<conditionExpression>ok</conditionExpression></sequenceFlow>"
+        "</process></definitions>"
+    )
+    graph = cbrkit.model.graph.from_bpmn(cbrkit.model.graph.parse_bpmn(document))
+    config = spec.infer({"a": graph}, cbrkit.io.Source(format="bpmn", graphs=True))
+
+    assert float(config.measure(graph, graph)) == 1.0
+
+
+def test_bpmn_graphs_beyond_the_pair_budget_are_mapped_with_lap():
+    pytest.importorskip("xsdata")
+    from cbrkit.sim.graphs.bpmn import measure as bpmn_measure
+
+    graph = cbrkit.model.graph.from_bpmn(
+        cbrkit.model.graph.parse_bpmn(
+            bpmn([("startEvent", "a"), ("task", "b"), ("task", "c"), ("endEvent", "d")])
+        )
+    )
+    measure = bpmn_measure(max_pairs=0)
+    lap = cbrkit.sim.graphs.LAP(
+        node_measure=measure.node_measure,
+        edge_measure=measure.edge_measure,
+        node_matcher=measure.node_matcher,
+        edge_matcher=measure.edge_matcher,
+    )
+    similarity = measure(graph, graph)
+
+    assert not similarity.exact
+    assert similarity.mapping == lap(graph, graph).mapping
+
+
+def test_inference_skips_keys_but_weighs_constants_and_follows_explicit_options():
+    cases = {
+        i: {"uid": i, "price": float(i * 10), "fuel": "gas", "huge": 2**70 * i}
+        | {"note": f"{'long text ' * 6}{i}"}
+        for i in range(1, 4)
+    } | {
+        4: {"uid": 4, "price": float("inf"), "fuel": "gas", "huge": 5, "note": "-" * 60}
+    }
+    source = cbrkit.io.Source(format="json", key_column="uid")
+    config = spec.infer(cases, source)
+    weights = {name: weight for name, (_, weight) in kinds(config.measure).items()}
+
+    assert weights["uid"] == 0.0
+    # a query for a constant matches every case, so it weighs like any attribute
+    assert weights["price"] == weights["huge"] == weights["fuel"] == 1.0
+    assert spec.Config.model_validate_json(spec.dumps(config)) == config
+
+    with pytest.raises(cbrkit.errors.Refused, match="weigh nothing"):
+        asyncio.run(
+            cbrkit.system.System.from_config(
+                config, cbrkit.indexable.InMemory(cases, key_type=int)
+            ).retrieve({"uid": 1})
+        )
+
+    rekeyed = spec.infer(cases, source.model_copy(update={"key_column": None}), config)
+
+    assert rekeyed.source.key_column is None
+
+    with pytest.raises(ValueError, match="embedder"):
+        spec.infer(cases, saved=config, embedder="e")
 
 
 def test_folders_skip_sidecars_and_hidden_files(tmp_path):
@@ -277,7 +354,7 @@ def test_refinement_is_validated():
         spec.refine(
             config,
             casebase,
-            cbrkit.sim.llm.LanguageModel("test-model", model),
+            cbrkit.sim.llm.LanguageModel("test-model", func=model),
             domain="paint shop",
         )
     )
@@ -311,7 +388,6 @@ def test_schema_is_derived_from_the_measures():
         "Measure",
         "Adaptation",
         "AttributeValue",
-        "AttributeValueAdaptation",
         "LAP",
         "Taxonomy",
         "Embedding",
@@ -334,7 +410,6 @@ def test_custom_measures_need_no_second_definition():
         """
 
         length: int = 1
-        kind: Literal["test_prefix"] = field(default="test_prefix", repr=False)
 
         def __call__(self, case: str, query: str) -> float:
             return float(case[: self.length] == query[: self.length])
@@ -351,6 +426,22 @@ def test_custom_measures_need_no_second_definition():
 
     with pytest.raises(ValidationError):
         spec.Config.model_validate_json(spec.dumps(custom))
+
+
+def test_custom_composites_are_no_leaves():
+    @serializable
+    @dataclass(slots=True, frozen=True, kw_only=True)
+    class Wrap:
+        """Scores a pair by a nested measure."""
+
+        inner: Annotated[Any, Family("measure")]
+
+        def __call__(self, case: Any, query: Any) -> float:
+            return self.inner(case, query)
+
+    with using(Family("measure", (Wrap,))):
+        assert "wrap" in resolve(MEASURES).by_kind
+        assert "wrap" not in spec.leaves().by_kind
 
 
 def test_custom_functions_are_never_dropped_silently():
@@ -388,16 +479,18 @@ def test_sequence_and_graph_measures_round_trip():
 
 def test_cycle_sections_round_trip_and_validate():
     config = spec.infer({0: {"price": 1.0}}, cbrkit.io.Source(format="csv"))
+    measure = config.measure
     config = config.model_copy(
         update={
             "reuse": cbrkit.reuse.Reuser(
                 adaptation=cbrkit.adapt.AttributeValueAdaptation(
                     attributes={"price": cbrkit.adapt.numbers.Aggregate()}
-                )
+                ),
+                measure=measure,
             ),
-            "retain": cbrkit.retain.Retainer(),
+            "retain": cbrkit.retain.Retainer(measure=measure),
             "maintain": cbrkit.maintain.Maintainer(
-                competence=0.9, remove=frozenset({"auxiliary"})
+                measure=measure, competence=0.9, remove=frozenset({"auxiliary"})
             ),
             "limits": spec.Limits(dry_run=True),
             "providers": spec.Providers(embedders={"text": "openai:small"}),
@@ -410,70 +503,64 @@ def test_cycle_sections_round_trip_and_validate():
         spec.Config.model_validate(config.model_dump() | {"source": {"format": "xlsx"}})
 
     with pytest.raises(ValueError, match="consistency"):
-        cbrkit.maintain.Maintainer(competence=0.9, consistency=0.5)
+        cbrkit.maintain.Maintainer(measure=measure, competence=0.9, consistency=0.5)
 
-    with pytest.raises(ValueError, match="extra"):
+    with pytest.raises(ValueError, match="color"):
         spec.case_model(config).model_validate({"price": 1.0, "color": "red"})
 
 
-def test_file_storage_keeps_concurrent_writes(tmp_path):
-    path = tmp_path / "cases.csv"
-    path.write_text("id,price\na,1\n")
-    source = cbrkit.io.Source(format="csv", key_column="id")
-    writers = [cbrkit.io.FileStorage(path=path, source=source) for _ in range(4)]
+def _retriever(config: spec.Config) -> cbrkit.retrieve.Retriever[Any, Any]:
+    assert isinstance(config.retrieve, cbrkit.retrieve.Retriever)
 
-    async def add() -> None:
-        await asyncio.gather(
-            *(
-                writers[i % 4].patch_index(
-                    upsert={f"k{i}": {"id": f"k{i}", "price": i}}
-                )
-                for i in range(20)
-            )
-        )
-
-    asyncio.run(add())
-    cases = asyncio.run(cbrkit.io.FileStorage(path=path, source=source).get_index())
-
-    assert len(cases) == 21
-    assert cases["k7"]["price"] == 7
+    return config.retrieve
 
 
-def test_file_storage_patches_keep_the_keys(tmp_path):
-    keyed = cbrkit.io.Source(format="csv", key_column="id")
-    path = tmp_path / "cases.csv"
-    path.write_bytes(b"\xef\xbb\xbfid,price\na,1\nb,2\n")
-    asyncio.run(
-        cbrkit.io.FileStorage(path=path, source=keyed).patch_index(
-            upsert={"b": {"id": "b", "price": 3}}
-        )
+def test_sections_carry_their_own_measure():
+    config = spec.infer({0: {"price": 1.0}}, cbrkit.io.Source(format="csv"))
+    dumped = config.model_dump(mode="json")
+
+    assert dumped["retrieve"]["measure"] == dumped["measure"]
+    assert dumped["reuse"]["measure"] == dumped["measure"]
+    assert _retriever(config).measure == config.measure
+
+    other = cbrkit.sim.generic.Equality()
+    replaced = config.with_measure(other)
+
+    assert replaced.reuse is not None
+    assert _retriever(replaced).measure == other
+    assert replaced.reuse.measure == other
+    assert spec.Config.model_validate(replaced.model_dump()) == replaced
+
+    own = config.model_copy(
+        update={"retrieve": cbrkit.retrieve.Retriever(measure=other, limit=3)}
     )
 
-    assert path.read_bytes() == b"\xef\xbb\xbfid,price\na,1\nb,3\n"
-
-    positional = cbrkit.io.Source(format="jsonl")
-    path = tmp_path / "cases.jsonl"
-    path.write_text('{"a": 1}\n')
-
-    with pytest.raises(cbrkit.errors.Refused):
-        asyncio.run(
-            cbrkit.io.FileStorage(path=path, source=positional).patch_index(
-                insert={5: {"a": 2}}
-            )
-        )
+    assert own.model_dump(mode="json")["retrieve"]["measure"]["kind"] == "equality"
+    assert _retriever(own.with_measure(config.measure)).measure == other
+    assert spec.Config.model_validate(
+        {**dumped, "retrieve": {"kind": "bm25", "limit": 2}}
+    ).retrieve == cbrkit.retrieve.BM25(limit=2)
 
 
-def test_stored_cases_allow_unmeasured_nested_fields():
+def test_bind_refuses_python_only_values_it_would_drop():
+    config = spec.infer({0: {"a": 1.0}}, cbrkit.io.Source(format="jsonl"))
+    retainer = cbrkit.retain.Retainer(measure=config.measure, partition=str)
+
+    with pytest.raises(ValueError, match="Retainer.partition"):
+        spec.bind(config.model_copy(update={"retain": retainer}))
+
+
+def test_stored_cases_refuse_unmeasured_nested_fields():
     config = spec.infer({0: {"car": {"price": 1.0}}}, cbrkit.io.Source(format="jsonl"))
     case = {"car": {"price": 1.0, "color": "red"}}
-    spec.case_model(config, stored=True).model_validate(case)
 
-    with pytest.raises(ValidationError):
-        spec.case_model(config).model_validate(case)
+    for stored in (False, True):
+        with pytest.raises(ValidationError, match=r"car(\.|\n.*)color"):
+            spec.case_model(config, stored=stored).model_validate(case)
 
 
 def test_measures_without_attributes_score_every_pair():
-    results = AttributeValue(attributes={})([({}, {}), ({}, {})])
+    results = AttributeValue(attributes={}).batch([({}, {}), ({}, {})])
 
     assert [result.similarities for result in results] == [{}, {}]
 
@@ -509,47 +596,84 @@ def test_writable_formats_round_trip(tmp_path, source):
 
     assert dict(cbrkit.io.load(path, source)) == cases
 
-    # cases keyed by position can only be added, deleting one would shift the others
-    keyed = source.key_column is not None or source.folder
-    storage = cbrkit.io.FileStorage(path=path, source=source)
-    asyncio.run(storage.put_index({k: cases[k] for k in keys[:2]}))
-    added = asyncio.run(
-        storage.patch_index(
-            delete=keys[:1] if keyed else None, add=[{"price": 99, "fuel": "new"}]
-        )
-    )
-    reloaded = dict(
-        asyncio.run(cbrkit.io.FileStorage(path=path, source=source).get_index())
-    )
 
-    assert len(added) == 1
-    assert reloaded[added[0]]["price"] == 99
-    assert (keys[0] in reloaded) is not keyed
-
-
-def test_render_matches_the_file_storage(tmp_path):
+def test_render_changes(tmp_path):
     source = cbrkit.io.Source(format="json", folder=True)
     cbrkit.io.save(tmp_path, source, {"a.json": {"x": 1}, "b.json": {"x": 2}})
     stored = cbrkit.io.load(tmp_path, source)
-    changes = cbrkit.model.Changes[str, dict[str, int]](
-        items=[
-            cbrkit.model.Update(key="a.json", value={"x": 3}, reason=""),
-            cbrkit.model.Remove(key="b.json", reason=""),
-        ],
-        expected=stored,
+    patch = Patch[str, dict[str, int]](
+        upsert={"a.json": {"x": 3}}, delete=["b.json"], expected=stored
     )
 
-    assert cbrkit.io.render(tmp_path, source, stored, changes) == {
+    assert cbrkit.io.render(tmp_path, source, stored, patch) == {
         tmp_path / "a.json": b'{\n  "x": 3\n}',
         tmp_path / "b.json": None,
     }
 
 
-def test_folder_storage_reloads_changed_members(tmp_path):
-    source = cbrkit.io.Source(format="json", folder=True)
-    cbrkit.io.save(tmp_path, source, {"a.json": {"x": 1}, "sub/b.json": {"x": 2}})
-    storage = cbrkit.io.FileStorage(path=tmp_path, source=source)
-    asyncio.run(storage.get_index())
-    (tmp_path / "sub" / "b.json").write_text('{"x": 30}')
+def test_file_storage_writes_the_file(tmp_path):
+    path = tmp_path / "cases.csv"
+    path.write_text("id,price\na,1\n")
+    storage = cbrkit.io.FileStorage(
+        path=path, source=cbrkit.io.Source(format="csv", key_column="id")
+    )
+    asyncio.run(
+        storage.patch_index(Patch(upsert={"b": {"id": "b", "price": 2}}, expected=None))
+    )
 
-    assert asyncio.run(storage.get_index())["sub/b.json"] == {"x": 30}
+    assert path.read_text() == "id,price\na,1\nb,2\n"
+    assert asyncio.run(storage.get_index())["b"]["price"] == 2
+
+
+def test_file_storages_on_one_file_serialize_their_writes(tmp_path):
+    path = tmp_path / "cases.jsonl"
+    source = cbrkit.io.Source(format="jsonl")
+    first = cbrkit.io.FileStorage(path=path, source=source)
+    second = cbrkit.io.FileStorage(path=path, source=source)
+
+    async def run():
+        await asyncio.gather(
+            first.patch_index(Patch(add=[{"a": 1}], expected=None)),
+            second.patch_index(Patch(add=[{"a": 2}], expected=None)),
+        )
+
+    asyncio.run(run())
+
+    assert sorted(path.read_text().splitlines()) == ['{"a":1}', '{"a":2}']
+
+
+def test_file_storage_refuses_a_patch_beyond_its_limits(tmp_path):
+    path = tmp_path / "cases.jsonl"
+    path.write_text('{"a":1}\n')
+    storage = cbrkit.io.FileStorage(
+        path=path,
+        source=cbrkit.io.Source(format="jsonl"),
+        limits=cbrkit.limits.Limits(max_cases=1),
+    )
+
+    with pytest.raises(cbrkit.errors.Refused):
+        asyncio.run(storage.patch_index(Patch(add=[{"a": 2}], expected=None)))
+
+    assert path.read_text() == '{"a":1}\n'
+
+
+def test_file_storage_refuses_a_file_that_changed_while_it_writes(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "cases.jsonl"
+    path.write_text('{"a":1}\n')
+    storage = cbrkit.io.FileStorage(path=path, source=cbrkit.io.Source(format="jsonl"))
+    contents = cbrkit.io._storage._contents
+
+    def racing(*args):
+        result = contents(*args)
+        path.write_text('{"a":1}\n{"a":2}\n')
+
+        return result
+
+    monkeypatch.setattr(cbrkit.io._storage, "_contents", racing)
+
+    with pytest.raises(cbrkit.errors.Conflict):
+        asyncio.run(storage.patch_index(Patch(add=[{"a": 3}], expected=None)))
+
+    assert path.read_text() == '{"a":1}\n{"a":2}\n'

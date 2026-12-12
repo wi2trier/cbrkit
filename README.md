@@ -46,7 +46,7 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 - `cbrkit.cycle`: Runs any sequence of retrievers, reusers, and revisers on one async engine.
 - `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, pgvector, sqlite-vec, zvec), the SQL ones with a required `scope` of the rows they reach, which `narrow` restricts further and `Unscoped.TABLE` lifts for an indexer.
 - `cbrkit.spec`: Declarative, serializable specifications of the measure and the phases of a case base, inferred by heuristics and refined by a language model.
-- `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP.
+- `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP, which parse keys once into the `key_type` (`int`, `str`, or `UUID`) that every storage declares.
 - `cbrkit.eval`: Retrieval metrics such as precision, recall, and nDCG as typed objects.
 - `cbrkit.model`, `cbrkit.typing`, `cbrkit.errors`, `cbrkit.helpers`, `cbrkit.schema`: Result models, the protocols and records (`Case`, `Patch`, `Add`, `Update`, `Remove`) for custom functions, exceptions, helpers, and the serialized forms of all functions as immutable `Family` sets of dataclasses.
   A `Family` is an immutable set of serializable dataclasses that share a `kind` tag, which validates and serializes its members by that tag and builds the JSON Schema offering all of them.
@@ -179,36 +179,49 @@ It is one of the companions beside a case base, together with the embedding cach
 `cbrkit.io.is_casebase` tells which files and folders may be case bases.
 Hosts that let users edit the sidecar offer the measures of `spec.leaves()` and record the changed decisions with `spec.mark_user`, so a later refinement by a language model keeps them.
 Given the saved sidecar, `spec.infer` returns it as it is or adds inferred decisions for new elements, and `spec.refine` refines it by a language model.
-The phases of the cycle are the sections of the sidecar, such as a `cbrkit.retain.Retainer` under `retain`, so the sidecar and the code configure them with the same fields.
+The phases of the cycle are the sections of the sidecar, such as a `cbrkit.retain.Retainer` under `retain`, so the sidecar and the code configure them with the same fields, and every section carries its own measure.
 Custom measures serialize like built-in ones once they are `cbrkit.schema.serializable` and the sidecar is read with `cbrkit.schema.extend(spec.Config, Family("measure", (MyMeasure,)))`.
+
+Applications that serve case bases of their users load files in memory with `cbrkit.system.load` and build a `cbrkit.system.System` from the result with `System.from_loaded`, which bound the size and cost with `cbrkit.spec.Limits`, inject their own embedders and language models, and keep loaded case bases and their embeddings in a `cbrkit.system.CaseBaseCache`.
+The `Loaded` record holds the cases, the schema of their queries, and the system for as long as it is cached.
+A `System` needs no specification for cases of your own: `System(storage=..., retriever=..., retainer=cbrkit.retain.Retainer(measure=..., duplicate=0.95, partition=lambda run: run.solution.passed))` returns typed outcomes whose hits hold your records, and the `partition` keeps passed and failed runs of the same task from replacing each other.
+Set `searches_storage` if a retriever that wraps a storage retriever, such as a `cbrkit.retrieve.Fuse` of them, searches the storage itself, so no request reads the whole storage but only the cases of the hits with `get_cases`.
 
 The `cli` extra runs the same steps without code, every command reads a JSON request (inline, `@file`, or `-` for stdin) and prints its outcome as JSON:
 
 ```shell
 cbrkit infer data/cars-1k.csv          # writes data/cars-1k.csv.cbrkit.json
+cbrkit describe data/cars-1k.csv        # attributes, measures, weights, values, and ranges
 cbrkit retrieve data/cars-1k.csv '{"query": {"price": 20000, "fuel": "gas"}, "limit": 3, "explain": true}'
-cbrkit retain data/cars-1k.csv @request.json
+cbrkit retain data/cars-1k.csv @request.json  # request dry_run to review a plan
 cbrkit maintain data/cars-1k.csv '{"dry_run": true}'
 cbrkit schema                           # JSON Schema of the sidecar file
 ```
 
 Optional sections of the sidecar enable reuse, revise, retain, and maintenance, and name the Pydantic AI models of embedders and language models, see `cbrkit.spec`.
 `cbrkit.spec.providers` binds these names with the `pydantic-ai` extra, and hosts pass their own functions by name instead, see `cbrkit.system`.
-Operations that the sidecar does not enable fail with exit code 1, and the case base is never written without a `retain` or `maintain` section.
+Operations that the sidecar does not enable fail with exit code 1.
+A single file of a writable format is written in place by `retain` and `maintain`, and a folder is a read-only snapshot, which enables neither, so changes to it need a writable storage supplied by the host.
+A query leaves out attributes whose values are blank (null, empty, or whitespace text, also in nested records), refuses unknown ones naming them, and refuses a query of records with no attribute left, each pointing to `describe`.
 
 ## Quickstart: Serving over REST and MCP
 
-The operations of a system are plain typed async functions of `cbrkit.system.operations.operations`, so the REST API, the MCP server, the command line, and the toolsets of agents offer the same names, descriptions, schemas, and behavior:
+The operations of a system are plain typed async functions of `cbrkit.system.operations`, so the REST API, the MCP server, the command line, and the toolsets of agents offer the same names, descriptions, schemas, and behavior:
 
 ```shell
-cbrkit serve data/cars-1k.csv                       # REST at http://127.0.0.1:8000, MCP at /mcp
-CBRKIT_TOKEN=secret cbrkit serve data/cars-1k.csv --host 0.0.0.0
+CBRKIT_TOKEN=secret cbrkit serve data/cars-1k.csv   # REST at http://127.0.0.1:8000, MCP at /mcp
+cbrkit serve data/cars-1k.csv --insecure --no-mcp   # without a token and without MCP, for local tests
+CBRKIT_TOKEN=secret cbrkit serve data/cars-1k.csv --host 0.0.0.0 --allowed-host cbr.example.com
 cbrkit mcp data/cars-1k.csv                         # MCP over stdio for local agents
 ```
 
 Requests only carry cases, queries, keys and numbers, never paths or code, and every change of the case base is planned on the server from the sidecar.
-A public address or a sidecar that writes the case base needs a token, which `CBRKIT_TOKEN` keeps out of the process list.
-`cbrkit.system` describes the routes, tools, status codes and security defaults, and `cbrkit.system.api.app` returns the ASGI app to compose with your own application, see [examples/cars_system.py](https://github.com/wi2trier/cbrkit/blob/main/examples/cars_system.py).
+`cbrkit infer` adds a `retain` section for formats that can be exported.
+`serve` requires a token for enabled write operations and every public address, which a read-only case base, such as a folder, never enables.
+`CBRKIT_TOKEN` keeps the token out of the process list.
+Without the `mcp` extra, pass `--no-mcp`.
+Requests are only accepted for loopback addresses unless `--allowed-host` names the host, such as that of a reverse proxy.
+`cbrkit.system` describes the routes, tools, status codes and security defaults, and `cbrkit.system.api.app` returns the ASGI app to compose with your own application, which likewise needs a token or `insecure=True` for write operations, see [examples/cars_system.py](https://github.com/wi2trier/cbrkit/blob/main/examples/cars_system.py).
 
 ## Logging
 

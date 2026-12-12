@@ -1,80 +1,177 @@
 """A CBR system built from a specification, see `System`."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, cast, override
 
-from ..cycle import run_query_async
+from pydantic import TypeAdapter
+
+from ..aio import to_thread
+from ..cycle import run_query
 from ..errors import Refused
-from ..helpers import to_thread
-from ..io import FileStorage, companion
-from ..model import Changes, Hit, Planner, QueryResult, SerializedFloat, replan
+from ..indexable import InMemory, SnapshotIndex
+from ..indexable._retriever import VectorStorageRetriever
+from ..io import FileStorage, companion, load
+from ..limits import Limits
+from ..maintain import Maintainer
+from ..model import Changes, Hit, QueryResult, SerializedFloat, apply, replan
 from ..model.graph import Graph
-from ..retain import Retainer, changed
-from ..retrieve import Retriever
+from ..retain import Retainer
+from ..retrieve import Ranking, Retriever
 from ..reuse import Reuser
 from ..revise import Reviser
 from ..schema import Model
-from ..sim import Measure
+from ..sim import AttributeValue
 from ..sim import explain as explain_similarity
-from ..spec import Config, Embedders, Models, Phase, bind, providers, read
-from ..typing import Casebase, FilePath, Storage
+from ..sim.embed import EmbeddingCache
+from ..spec import (
+    Config,
+    Embedders,
+    Models,
+    bind,
+    normalize_query,
+    providers,
+    read,
+)
+from ..typing import (
+    Batch,
+    Casebase,
+    CbrFunc,
+    FilePath,
+    Index,
+    Remove,
+    SimFunc,
+    Storage,
+    WeightedAggregatorFunc,
+)
+from ._describe import Description, describe
+from ._loaded import Loaded
 
 __all__ = [
-    "Key",
     "Outcome",
+    "Plan",
     "System",
 ]
 
-type Key = int | str
-"""Key of a case."""
 
-type _Step[V] = Retriever[V, SerializedFloat] | Reuser[V, Any] | Reviser[V, Any]
-
-
-class Outcome[C](Model):
-    """The result of every operation of a system.
+class Outcome[K, V](Model):
+    """The typed result of every operation of a system, with the cases as the system holds them.
 
     `model_dump(mode="json")` gives plain JSON, with graph cases in their serialized form,
     which the REST API, the MCP server, and the command line return.
 
     Args:
-        hits: Cases by descending similarity to the query, such as retrieved cases or accepted solutions,
-            keyed by their position in the request, or the cases as stored by a retain run.
+        hits: Cases by descending similarity to the query, such as retrieved cases keyed by their keys in the case base
+            or the solutions that revise accepted, keyed by their position in the request.
+            The similarity of a hit is its `score`, with the details of its measure.
         changes: Changes of a retain or maintenance run with their reasons
             and the review of the stored cases, None for the other operations.
     """
 
-    hits: Sequence[Hit[Key, C, SerializedFloat]] = ()
-    changes: Changes[Key, C] | None = None
+    hits: Sequence[Hit[K, V, SerializedFloat]] = ()
+    changes: Changes[K, V] | None = None
+
+
+@dataclass(slots=True)
+class Plan[K, V]:
+    """The changes of a run that was planned without writing them, which `System.apply` applies exactly as planned.
+
+    It is no frozen value, since applying it claims it for good.
+
+    Args:
+        outcome: The hits and the planned changes with their reasons, which a person reviews.
+        snapshot: The stored cases that the changes were planned on, which `System.apply` expects to be unchanged,
+            None if they were planned on none.
+        applied: Whether `System.apply` applied it.
+    """
+
+    outcome: Outcome[K, V]
+    snapshot: Casebase[K, V] | None
+    applied: bool = False
+
+
+class _Job[K, V](NamedTuple):
+    """Changes that a run plans on the stored cases, which it reads only if it compares them."""
+
+    plan: Callable[[Casebase[K, V]], Changes[K, V]]
+    reads: bool = True
+
+
+@lru_cache
+def _key_adapter[T](key_type: type[T]) -> TypeAdapter[T]:
+    return TypeAdapter(key_type)
+
+
+class _Found[K, V](NamedTuple):
+    """What a query found: the query, the retrieved cases, and the result of the last phase that ran."""
+
+    query: V
+    retrieved: Casebase[K, V]
+    result: QueryResult[K, V, Any]
+
+
+@dataclass(slots=True, frozen=True)
+class _Imported[K, V](SnapshotIndex[K, V]):
+    """The cases of an imported case base that has no storage to write, such as a folder."""
+
+    cases: Casebase[K, V]
+    key_type: type[K]
+
+    @override
+    async def get_index(self) -> Casebase[K, V]:
+        return self.cases
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class System[V]:
-    """A CBR system built from a specification that retrieves, reuses, revises, retains, and maintains cases.
+class System[K, V]:
+    """A CBR system that retrieves, reuses, revises, retains, and maintains the cases of a storage.
 
-    A phase without its section is off, so its operation does what the cycle does without it:
+    The phases are fields, any `cbrkit.typing.CbrFunc` for retrieve, reuse, and revise,
+    so a retriever that fuses a dense and a sparse search or a reranker runs like those that `from_config` builds from a specification.
+    A phase without a function is off, so its operation does what the cycle does without it:
     reuse proposes the retrieved cases as they are, revise accepts every solution,
-    and retain and maintain change nothing, so the case base is only written with a `retain` or `maintain` section.
+    and retain and maintain change nothing, so the case base is only written with a `cbrkit.retain.Retainer` or a `cbrkit.maintain.Maintainer`, or by `forget`.
     The methods are the four phases after Aamodt and Plaza (1994), the whole cycle,
-    and the maintenance of the case base outside the cycle,
+    and the maintenance and forgetting of the case base outside the cycle,
     take the query first if they need one, and return the same `Outcome`: hits and the changes of a run.
     They are asynchronous, since they read and write the storage and may embed or generate,
-    and run the pure phases in a worker thread, see `cbrkit.cycle.run_async`.
-    The configuration, with the language models of the providers, describes how they were produced.
-    They take and return cases as the storage holds them, such as mappings or graphs,
-    of type `V`, which pydantic validates from and serializes to JSON,
-    so they serve as the operations of `cbrkit.system.api`, `cbrkit.system.mcp`, and the command line.
+    and run the pure phases in a worker thread, see `cbrkit.cycle.run`.
+    A request is bounded by `limits`, which cut the final ranking of a request.
+    The keys are those of the storage, of its `key_type`, which the REST API, the MCP server, and the command line parse from JSON once.
+    They take and return cases as the storage holds them, of any type `V`,
+    such as mappings, graphs, or `cbrkit.typing.Case`s of your own records,
+    so a system is built directly from its fields with no specification.
+    A `config` adds what needs one, the explanation of a similarity by its measure and the operations of
+    `cbrkit.system.operations`, which serve as the REST API (`cbrkit.system.api`), the MCP server (`cbrkit.system.mcp`),
+    and the command line with the models of the cases, which pydantic validates from and serializes to JSON.
+
+    A retriever that searches the storage itself, such as `cbrkit.indexable.PgvectorRetriever`, compares no case,
+    so a system never reads the whole storage for a request, only the cases of the hits with `Index.get_cases`.
+    A `cbrkit.indexable.VectorStorageRetriever` is detected, a retriever that wraps one, such as a `cbrkit.retrieve.Fuse` of them, needs `searches_storage`.
+    Retain compares a solution with the stored cases only if it looks for duplicates,
+    and a `cbrkit.retain.Retainer` with a `partition` looks for them only among the cases of the group of the solution.
+
+    `from_config` builds a system from a specification, `from_path` from files on disk,
+    and `from_loaded` from files in memory that `cbrkit.system.load` read, which hosts bound by `Limits` and cache with `CaseBaseCache`.
 
     Args:
-        config: The specification with the similarity and the sections of the cycle.
-        storage: The cases, such as `cbrkit.io.FileStorage` or `cbrkit.indexable.InMemory`.
-        embedders: Embedding functions by the names the measures refer to, see `cbrkit.spec.bind`.
-        models: Language models by the names the measures and adaptations refer to, see `cbrkit.spec.bind`.
-
-    Raises:
-        cbrkit.errors.Unbound: If an embedder or language model of the specification is bound to no function.
+        storage: The cases, such as `cbrkit.indexable.InMemory`.
+            Retain, maintain, and forget write them if it is a `cbrkit.typing.Storage`, and the case base is read-only otherwise.
+        retriever: Finds the cases for a query, such as a `cbrkit.retrieve.Retriever`, a `cbrkit.retrieve.Fuse`, or a chain with a reranker.
+        reuser: Adapts the retrieved cases to the query, the retrieved cases are proposed as they are if None.
+        reviser: Repairs and assesses the proposed solutions, every solution is accepted if None.
+        retainer: Plans the changes that store the accepted solutions, nothing is stored if None.
+        maintainer: Maintains the case base outside the cycle, no maintenance if None.
+        searches_storage: Whether the retriever searches the storage itself, so no case is passed to it and the cases of its hits are read instead.
+            It is true anyway for a `cbrkit.indexable.VectorStorageRetriever`,
+            and is needed for a retriever that wraps one, since only that retriever knows its storage.
+            The whole storage is read for every request otherwise.
+        limits: Bounds of a request, those of the configuration if built by `from_config`.
+        config: The specification that describes the cases and the system, which explanations derive the measures of their similarities from
+            and the operations their models of cases, None if built from the fields.
+        described: The description of the case base if its cases are fixed, which `describe` returns without scanning them again.
 
     Examples:
         >>> import asyncio
@@ -82,37 +179,99 @@ class System[V]:
         >>> from cbrkit.io import Source
         >>> from cbrkit.spec import infer
         >>> cases = {0: {"price": 10.0}, 1: {"price": 20.0}, 2: {"price": 40.0}}
-        >>> system = System(config=infer(cases, Source(format="json")), storage=InMemory(cases))
+        >>> system = System.from_config(infer(cases, Source(format="json")), InMemory(cases, key_type=int))
         >>> outcome = asyncio.run(system.retrieve({"price": 18.0}, limit=2))
         >>> [hit.key for hit in outcome.hits]
         [1, 0]
-        >>> outcome.model_dump(mode="json")["hits"][0]["value"]
+        >>> outcome.hits[0].value
         {'price': 20.0}
         >>> [hit.key for hit in asyncio.run(system.retrieve(key=0, limit=1)).hits]
         [1]
+
+        Any cases need no specification, such as the assessed runs of an agent that are retained apart by their verdict:
+
+        >>> from cbrkit.retain import Retainer
+        >>> from cbrkit.retrieve import Retriever
+        >>> from cbrkit.sim.generic import Equality
+        >>> from cbrkit.typing import Case
+        >>> runs = System(
+        ...     storage=InMemory(key_type=int),
+        ...     retriever=Retriever(measure=Equality(), limit=3),
+        ...     retainer=Retainer(
+        ...         measure=Equality(), duplicate=1.0, partition=lambda run: run.solution
+        ...     ),
+        ... )
+        >>> for verdict in ("passed", "failed", "passed"):
+        ...     _ = asyncio.run(runs.retain(Case(problem="task"), [Case(problem="task", solution=verdict)]))
+        >>> [(hit.key, hit.value.solution) for hit in asyncio.run(runs.retrieve(Case(problem="task"))).hits]
+        [(0, 'passed'), (1, 'failed')]
     """
 
-    config: Config
-    storage: Storage[Any, V]
-    embedders: Embedders = field(default_factory=dict)
-    models: Models = field(default_factory=dict)
-    _bound: Config = field(init=False, repr=False)
-    _retainer: Retainer[Any, V] | None = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        bound = bind(self.config, self.embedders, self.models)
-        object.__setattr__(self, "_bound", bound)
-        object.__setattr__(self, "_retainer", bound.retainer(self.storage))
+    storage: Index[K, V]
+    retriever: CbrFunc[Any, V, Any]
+    reuser: CbrFunc[Any, V, Any] | None = None
+    reviser: CbrFunc[Any, V, Any] | None = None
+    retainer: Retainer[Any, V] | None = None
+    maintainer: Maintainer[Any, V] | None = None
+    searches_storage: bool = False
+    limits: Limits = field(default_factory=Limits)
+    config: Config | None = None
+    described: Description | None = None
 
     @classmethod
-    def load(
+    def from_config(
+        cls,
+        config: Config,
+        storage: Index[K, V],
+        embedders: Embedders | None = None,
+        models: Models | None = None,
+        limits: Limits | None = None,
+    ) -> System[K, V]:
+        """Builds a system from a specification, binding the embedders and language models it names.
+
+        Args:
+            config: The specification with the similarity and the sections of the cycle.
+            storage: The cases.
+            embedders: Embedding functions by the names the measures refer to, see `cbrkit.spec.bind`.
+                Wrap them in `cbrkit.sim.embed.EmbeddingCache` to embed every text only once.
+            models: Language models by the names the measures and adaptations refer to, see `cbrkit.spec.bind`.
+            limits: Bounds that hold on top of those of the configuration, whichever is stricter, see `cbrkit.spec.Limits.capped`.
+
+        Raises:
+            cbrkit.errors.Unbound: If an embedder or language model of the specification is bound to no function.
+        """
+        bound = bind(config, embedders, models)
+        bounds = bound.limits if limits is None else bound.limits.capped(limits)
+        maintainer = bound.maintain
+
+        if maintainer is not None and bounds.max_maintained is not None:
+            maintainer = replace(
+                maintainer, max_cases=min(maintainer.max_cases, bounds.max_maintained)
+            )
+
+        return cls(
+            config=config.model_copy(update={"limits": bounds}),
+            storage=storage,
+            retriever=bound.retrieve,
+            reuser=bound.reuse,
+            reviser=bound.revise,
+            retainer=bound.retain,
+            maintainer=maintainer,
+            limits=bounds,
+        )
+
+    @classmethod
+    def from_path(
         cls,
         casebase: FilePath,
         config: FilePath | None = None,
         embedders: Embedders | None = None,
         models: Models | None = None,
-    ) -> System[Any]:
-        """Loads a case base with its sidecar file and binds the providers of its specification, see `cbrkit.spec.providers`.
+    ) -> System[Any, Any]:
+        """Imports a case base from disk with its sidecar file and binds the providers of its specification.
+
+        A single file of a writable format is a `cbrkit.io.FileStorage` that retain and maintain write,
+        any other case base, such as a folder, is an imported snapshot that is read-only.
 
         Args:
             casebase: Path of the case base file or folder.
@@ -123,75 +282,210 @@ class System[V]:
         spec = read(config or companion(casebase, "sidecar"))
         embedders, models = providers(spec, embedders, models, casebase=casebase)
 
-        return cls(
-            config=spec,
-            storage=FileStorage(path=Path(casebase), source=spec.source),
-            embedders=embedders,
-            models=models,
+        source = spec.source
+        storage = (
+            FileStorage(path=Path(casebase), source=source, limits=spec.limits)
+            if source.writable and not source.folder
+            else _Imported[Any, Any](load(casebase, source, spec.limits), source.keys)
         )
 
-    async def _outcome(
-        self,
-        result: QueryResult[Any, V, SerializedFloat] | None = None,
-        changes: Changes[Any, V] | None = None,
-        explain: Measure[V, Any] | None = None,
-    ) -> Outcome[V]:
-        """The outcome of a run, whose hits `explain` breaks down if given, the measure of the phase that scored them."""
-        hits = [] if result is None else result.hits()
+        return cls.from_config(spec, storage, embedders, models)
 
-        if explain is not None and result is not None:
+    @classmethod
+    def from_loaded(
+        cls,
+        loaded: Loaded[Any],
+        embedders: Embedders | None = None,
+        models: Models | None = None,
+        limits: Limits | None = None,
+    ) -> System[Any, Any]:
+        """Builds a system over files in memory that `cbrkit.system.load` read, with a configuration inferred from the cases.
+
+        The cases stay in memory and are never written.
+        The embedders keep the vectors of the cases in the loaded case base,
+        so a system built from it again through a `CaseBaseCache` embeds them only once.
+        The bound configuration and the description are built once for the same embedders, models, and limits,
+        so building a system for every request copies nothing.
+
+        Args:
+            loaded: The case base, see `cbrkit.system.load`.
+            embedders: Embedding functions of the host by name.
+            models: Language models of the host by name.
+            limits: Bounds on every request.
+
+        Raises:
+            cbrkit.errors.Unbound: If an embedder or language model of the configuration is bound to no function.
+
+        Examples:
+            >>> import asyncio
+            >>> from cbrkit.system import load
+            >>> system = System.from_loaded(load({"cars.json": b'[{"price": 1.0}, {"price": 2.0}]'}))
+            >>> len(asyncio.run(system.storage.get_index()))
+            2
+        """
+        storage = InMemory[Any, Any](loaded.cases, key_type=loaded.config.source.keys)
+
+        def build() -> System[Any, Any]:
+            system = cls.from_config(
+                loaded.config,
+                storage,
+                {
+                    name: EmbeddingCache(
+                        embedder=func, store=loaded.embedding_store(name, func)
+                    )
+                    for name, func in (embedders or {}).items()
+                },
+                models,
+                limits,
+            )
+
+            return replace(
+                system,
+                described=describe(
+                    system.specification, loaded.cases, limit=system.limits.max_limit
+                ),
+            )
+
+        key = (dict(embedders or {}), dict(models or {}), limits)
+
+        # a storage of its own keeps the writes of one request from the next
+        return replace(loaded.memoized(key, build), storage=storage)
+
+    def _limit(self, limit: int | None) -> int:
+        """The number of cases of a request, the maximal limit if None, bounded by the limits.
+
+        Raises:
+            cbrkit.errors.Refused: If the limit is less than one.
+        """
+        if limit is None:
+            return self.limits.max_limit
+
+        if limit < 1:
+            raise Refused("The limit must be at least 1")
+
+        return min(limit, self.limits.max_limit)
+
+    def _retriever(self, limit: int | None, spare: int = 0) -> CbrFunc[Any, V, Any]:
+        """The retriever keeping the cases of the limit and `spare` more, so the cost of a request follows it, the configured limit if None."""
+        retriever = self.retriever
+
+        if not isinstance(retriever, Ranking):
+            return retriever
+
+        return replace(
+            retriever,
+            limit=self._limit(retriever.limit if limit is None else limit) + spare,
+        )
+
+    @property
+    def writable(self) -> bool:
+        """Whether the storage can be written, which retain, maintain, and forget need."""
+        return isinstance(self.storage, Storage)
+
+    def _storage(self) -> Storage[K, V]:
+        """The storage to write.
+
+        Raises:
+            cbrkit.errors.Refused: If the case base is read-only.
+        """
+        if not isinstance(self.storage, Storage):
+            raise Refused("The case base is read-only")
+
+        return self.storage
+
+    @property
+    def key_type(self) -> type[K]:
+        """The type of the keys of the cases, which the interfaces that receive keys as text parse them into."""
+        return self.storage.key_type
+
+    @property
+    def key_adapter(self) -> TypeAdapter[K]:
+        """The validator that parses a key from JSON or text into its `key_type`, built once per type."""
+        return _key_adapter(self.key_type)
+
+    @property
+    def specification(self) -> Config:
+        """The configuration that the operations and explanations of the system derive from.
+
+        Raises:
+            ValueError: If the system was built from its fields without a configuration.
+        """
+        if self.config is None:
+            raise ValueError("The system has no configuration")
+
+        return self.config
+
+    def _measure(
+        self, *, reuse: bool = False, revise: bool = False
+    ) -> SimFunc[V, Any] | None:
+        """The measure of the specification that scored the hits of the last phase that ran, None if it has none.
+
+        Args:
+            reuse: Whether the reuse phase ran, if the system has one.
+            revise: Whether the revise phase ran, if the system has one.
+
+        Raises:
+            ValueError: If the system has no configuration.
+        """
+        config = self.specification
+        phases = (
+            config.retrieve,
+            config.reuse if reuse and self.reuser is not None else None,
+            config.revise if revise and self.reviser is not None else None,
+        )
+        phase = next(phase for phase in reversed(phases) if phase is not None)
+
+        if isinstance(phase, Retriever | Reuser | Reviser):
+            return phase.measure
+
+        return None
+
+    async def _outcome[J](
+        self,
+        result: QueryResult[J, V, SerializedFloat],
+        *,
+        limit: int | None = None,
+        explain: SimFunc[V, Any] | None = None,
+    ) -> Outcome[J, V]:
+        """The outcome of a run, whose best hits `explain` breaks down if given."""
+        hits = result.hits(self._limit(limit))
+
+        if explain is not None:
             hits = await to_thread(self._explain, hits, result.query, explain)
 
-        return Outcome(hits=hits, changes=changes)
+        return Outcome(hits=hits)
 
-    def _explain(
+    def _explain[J](
         self,
-        hits: Sequence[Hit[Any, V, SerializedFloat]],
+        hits: Sequence[Hit[J, V, SerializedFloat]],
         query: V,
-        measure: Measure[V, Any],
-    ) -> list[Hit[Any, V, SerializedFloat]]:
+        measure: SimFunc[V, Any],
+    ) -> list[Hit[J, V, SerializedFloat]]:
         return [
-            hit.model_copy(
-                update={
-                    "explanation": explain_similarity(
-                        hit.value, query, hit.score, measure
-                    )
-                }
+            replace(
+                hit,
+                explanation=explain_similarity(hit.value, query, hit.score, measure),
             )
             for hit in hits
         ]
 
     def _solutions(self, solutions: Sequence[V]) -> dict[int, V]:
-        if len(solutions) > self.config.limits.max_limit:
+        if len(solutions) > self.limits.max_limit:
             raise Refused("There are more solutions than the maximal limit")
 
         return dict(enumerate(solutions))
 
-    def _retriever(self, limit: int | None) -> Retriever[V, SerializedFloat]:
-        retriever = self._bound.phase(self._bound.retrieve)
-        bound = min(
-            limit or retriever.limit or self.config.limits.max_limit,
-            self.config.limits.max_limit,
-        )
-
-        return replace(retriever, limit=bound)
-
-    def _steps(
-        self, limit: int | None, *sections: Reuser[V, Any] | Reviser[V, Any] | None
-    ) -> list[_Step[V]]:
-        """The retriever of the limit and the configured sections, in order and with their measures filled in."""
+    def _phases(self, *, revise: bool) -> list[CbrFunc[Any, V, Any]]:
+        """The reuse and, if asked, the revise phase that the system has, in order."""
         return [
-            self._retriever(limit),
-            *(
-                self._bound.phase(section)
-                for section in sections
-                if section is not None
-            ),
+            phase
+            for phase in (self.reuser, self.reviser if revise else None)
+            if phase is not None
         ]
 
-    def _check_cost(self, casebase: Casebase[Any, V], *queries: V) -> None:
+    def _check_cost(self, casebase: Casebase[Any, V], queries: Iterable[V]) -> None:
         """Refuses comparing the queries with the cases if their graphs compare more node pairs than the limits allow."""
-        budget = self.config.limits.max_node_pairs
+        budget = self.limits.max_node_pairs
 
         if budget is None:
             return
@@ -204,55 +498,166 @@ class System[V]:
         if pairs > budget:
             raise Refused(f"The graphs compare {pairs} node pairs, more than {budget}")
 
-    async def _resolve(
-        self, query: V | None, key: Key | None
-    ) -> tuple[Casebase[Any, V], V]:
-        """The cases to compare and the query, a stored case if a key is given, which is left out of the cases.
+    def _normalized(self, query: V) -> V:
+        """The record query without its blank attributes, refused if it names unknown ones or none that weighs is left.
+
+        A query that is no record of a case base of records, such as a graph, is as it is.
 
         Raises:
-            cbrkit.errors.Refused: If neither or both of query and key are given, the key is unknown,
-                or a graph query compares more node pairs than the limits allow.
+            cbrkit.errors.Refused: See `cbrkit.spec.normalize_query`, or if no attribute with a value is left
+                or all of them weigh nothing, such as identifiers.
         """
-        stored = await self.storage.get_index()
+        measure = None if self.config is None else self.config.measure
+
+        if not (isinstance(measure, AttributeValue) and isinstance(query, Mapping)):
+            return query
+
+        named = normalize_query(query, measure.attributes)
+        aggregator = measure.aggregator
+
+        if not named:
+            raise Refused(
+                "The query names no attribute with a value, so every case would be as similar as any other. "
+                "Pass at least one attribute, call describe for them."
+            )
+
+        if isinstance(aggregator, WeightedAggregatorFunc) and all(
+            aggregator.weight(name) <= 0 for name in named
+        ):
+            raise Refused(
+                f"The attributes {sorted(named)} of the query weigh nothing, so every case would be as similar as any other. "
+                "Pass an attribute that weighs, call describe for the weights."
+            )
+
+        return cast(V, named)
+
+    @property
+    def _searches_storage(self) -> bool:
+        """Whether the retriever searches the storage itself, so it compares no case."""
+        return self.searches_storage or isinstance(
+            self.retriever, VectorStorageRetriever
+        )
+
+    async def _candidates(
+        self, query: V | None, key: K | None
+    ) -> tuple[V, Casebase[K, V] | None, K | None]:
+        """The query, the cases to compare it with, None if the retriever searches the storage itself, and the key of the stored case that is the query.
+
+        A stored case that is the query is left out of the cases.
+
+        Raises:
+            cbrkit.errors.Refused: If neither or both of query and key are given,
+                the key is unknown, or graphs compare more node pairs than the limits allow.
+        """
+        searches = self._searches_storage
 
         if query is not None and key is None:
-            casebase = stored
+            query = self._normalized(query)
+            casebase = None if searches else await self.storage.get_index()
         elif query is None and key is not None:
+            stored = await (
+                self.storage.get_cases([key]) if searches else self.storage.get_index()
+            )
+
             if key not in stored:
                 raise Refused(f"There is no case {key!r}")
 
             query = stored[key]
-            casebase = {k: v for k, v in stored.items() if k != key}
+            casebase = (
+                None if searches else {k: v for k, v in stored.items() if k != key}
+            )
         else:
-            raise Refused("Pass either a query or the key of a stored case")
+            raise Refused(
+                "Pass either a query or the key of a stored case. Call describe for the attributes."
+            )
 
-        self._check_cost(casebase, query)
+        if casebase is not None:
+            self._check_cost(casebase, [query])
 
-        return casebase, query
+        return query, casebase, key
 
-    async def _changes[**P](
+    async def _search(
         self,
-        planner: Planner[Any, V, P],
-        dry_run: bool,
-        /,
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> Changes[Any, V]:
-        """The changes of a run, applied with `cbrkit.model.replan` or only planned in a dry run."""
-        if dry_run:
-            stored = await self.storage.get_index()
+        query: V | None,
+        key: K | None,
+        limit: int | None,
+        *phases: CbrFunc[Any, V, Any],
+    ) -> _Found[K, V]:
+        """Retrieves the cases for a query or a stored case and runs the phases on the retrieved cases.
 
-            return await to_thread(planner.plan, stored, *args, **kwargs)
+        Raises:
+            cbrkit.errors.Refused: See `_candidates`.
+        """
+        query, casebase, key = await self._candidates(query, key)
+        searches = self._searches_storage
+        # a storage search may rank the stored case that is the query, so it ranks one more to leave it out
+        spare = int(searches and key is not None)
+        retriever = self._retriever(limit, spare)
+        result = await run_query(casebase, query, retriever)
 
-        return await replan(planner, self.storage, *args, **kwargs)
+        if searches:
+            keys = [k for k in result.ranking if k != key]
+
+            if isinstance(retriever, Ranking) and retriever.limit is not None:
+                keys = keys[: retriever.limit - spare]
+
+            cases = await self.storage.get_cases(keys)
+            result = QueryResult(
+                query=query,
+                casebase=cases,
+                similarities={
+                    k: v for k, v in result.similarities.items() if k in cases
+                },
+            )
+            self._check_cost(cases, [query])
+
+        retrieved = result.casebase
+
+        if phases:
+            result = await run_query(retrieved, query, *phases)
+
+        return _Found(query, retrieved, result)
+
+    async def _plan(self, job: _Job[K, V]) -> Plan[K, V]:
+        """The changes of a job planned on the stored cases, which are read only if it compares them."""
+        stored = await self.storage.get_index() if job.reads else None
+        changes = await to_thread(job.plan, {} if stored is None else stored)
+
+        return Plan(Outcome(changes=changes), stored)
+
+    async def _write(self, job: _Job[K, V], dry_run: bool) -> Outcome[K, V]:
+        """The changes of a job, applied with `cbrkit.model.replan` or only planned in a dry run, which the limits may enforce."""
+        if dry_run or self.limits.dry_run:
+            return (await self._plan(job)).outcome
+
+        if job.reads:
+            return Outcome(changes=await replan(job.plan, self._storage()))
+
+        return Outcome(
+            changes=await apply(self._storage(), await to_thread(job.plan, {}), None)
+        )
+
+    async def describe(self) -> Description:
+        """Describes the case base: its attributes with how each is compared and weighted, their values or ranges, and its number of cases.
+
+        Use it to learn what a query may name before retrieving, or what the cases look like.
+        """
+        if self.described is not None:
+            return self.described
+
+        cases = None if self._searches_storage else await self.storage.get_index()
+
+        return await to_thread(
+            describe, self.specification, cases, limit=self._limit(None)
+        )
 
     async def retrieve(
         self,
         query: V | None = None,
-        key: Key | None = None,
+        key: K | None = None,
         limit: int | None = None,
         explain: bool = False,
-    ) -> Outcome[V]:
+    ) -> Outcome[K, V]:
         """Retrieves the cases that are most similar to a query or to a stored case.
 
         Args:
@@ -264,20 +669,20 @@ class System[V]:
         Raises:
             cbrkit.errors.Refused: If neither or both of query and key are given, the key is unknown,
                 or a graph query compares more node pairs than the limits allow.
+            ValueError: If asked to explain without a configuration.
         """
-        casebase, query = await self._resolve(query, key)
-        retriever = self._retriever(limit)
-        result = await run_query_async(casebase, query, retriever)
+        measure = self._measure() if explain else None
+        found = await self._search(query, key, limit)
 
-        return await self._outcome(result, explain=_measure(retriever, explain))
+        return await self._outcome(found.result, limit=limit, explain=measure)
 
     async def reuse(
         self,
         query: V | None = None,
-        key: Key | None = None,
+        key: K | None = None,
         limit: int | None = None,
         explain: bool = False,
-    ) -> Outcome[V]:
+    ) -> Outcome[K, V]:
         """Retrieves the most similar cases and adapts them to a query or to a stored case.
 
         Args:
@@ -286,21 +691,21 @@ class System[V]:
             limit: Maximal number of cases, the configured limit if None.
             explain: Break the similarity of every case down by attribute or graph element.
 
-        Without a reuse section, the retrieved cases are proposed as they are.
+        Without a reuse phase, the retrieved cases are proposed as they are.
 
         Raises:
             cbrkit.errors.Refused: If neither or both of query and key are given, the key is unknown,
                 or a graph query compares more node pairs than the limits allow.
+            ValueError: If asked to explain without a configuration.
         """
-        casebase, query = await self._resolve(query, key)
-        steps = self._steps(limit, self._bound.reuse)
-        result = await run_query_async(casebase, query, *steps)
+        measure = self._measure(reuse=True) if explain else None
+        found = await self._search(query, key, limit, *self._phases(revise=False))
 
-        return await self._outcome(result, explain=_measure(steps[-1], explain))
+        return await self._outcome(found.result, limit=limit, explain=measure)
 
     async def revise(
         self, query: V, solutions: Sequence[V], explain: bool = False
-    ) -> Outcome[V]:
+    ) -> Outcome[int, V]:
         """Repairs and assesses solutions of a query, keeping the accepted ones.
 
         Args:
@@ -308,21 +713,24 @@ class System[V]:
             solutions: The solutions, keyed by their position in the hits.
             explain: Break the similarity of every solution down by attribute or graph element.
 
-        Without a revise section, every solution is accepted and ranked by its similarity to the query.
-
         Raises:
-            cbrkit.errors.Refused: If there are more solutions than the maximal limit of retrieve.
+            cbrkit.errors.Refused: If the system has no revise phase,
+                or there are more solutions than the maximal limit of retrieve.
+            ValueError: If asked to explain without a configuration.
         """
-        reviser = self._bound.phase(self._bound.revise or Retriever())
-        casebase = self._solutions(solutions)
-        self._check_cost(casebase, query)
-        result = await run_query_async(casebase, query, reviser)
+        if self.reviser is None:
+            raise Refused("The system has no revise phase")
 
-        return await self._outcome(result, explain=_measure(reviser, explain))
+        measure = self._measure(revise=True) if explain else None
+        casebase = self._solutions(solutions)
+        self._check_cost(casebase, [query])
+        result = await run_query(casebase, query, self.reviser)
+
+        return await self._outcome(result, explain=measure)
 
     async def retain(
         self, query: V, solutions: Sequence[V], dry_run: bool = False
-    ) -> Outcome[V]:
+    ) -> Outcome[K, V]:
         """Stores solutions of a query in the case base as they are, such as solutions that revise accepted or a person confirmed.
 
         The changes add them or merge them into the stored cases they duplicate, each change with its reason,
@@ -332,46 +740,86 @@ class System[V]:
         Args:
             query: The query that the solutions solve.
             solutions: The solutions to store.
-            dry_run: Plan without changing the case base, the configuration may enforce it.
+            dry_run: Plan without changing the case base, the configuration may enforce it, see `plan_retain`.
 
-        Without a retain section, nothing is stored.
+        Without a retain phase, nothing is stored.
 
         Raises:
             cbrkit.errors.Refused: If there are more solutions than the maximal limit,
                 or comparing graph solutions with the stored cases compares more node pairs than the limits allow.
         """
-        if self._retainer is None:
-            return await self._outcome(changes=Changes())
-
-        solved = self._solutions(solutions)
-        changes = await self._store(self._retainer, solved, query, dry_run)
-
-        return await self._outcome(changes=changes)
-
-    async def _store(
-        self,
-        retainer: Retainer[Any, V],
-        solutions: Casebase[Any, V],
-        query: V,
-        dry_run: bool,
-        stored: Casebase[Any, V] | None = None,
-    ) -> Changes[Any, V]:
-        """The changes of storing solutions of a query, applied or only planned in a dry run.
-
-        Args:
-            stored: The cases the solutions are compared with for duplicates, read from the storage if None.
-        """
-        if retainer.duplicate is not None:
-            cases = await self.storage.get_index() if stored is None else stored
-            self._check_cost(cases, *solutions.values())
-
-        return await self._changes(
-            retainer, dry_run or self.config.limits.dry_run, [(solutions, query)]
+        return await self.retain_batches(
+            [Batch(dict(enumerate(solutions)), query)], dry_run
         )
 
+    async def plan_retain(self, query: V, solutions: Sequence[V]) -> Plan[K, V]:
+        """Plans `retain` without changing the case base, so a person can review the changes before `apply` makes exactly these.
+
+        Args:
+            query: The query that the solutions solve.
+            solutions: The solutions to store.
+
+        Raises:
+            cbrkit.errors.Refused: See `retain`.
+        """
+        if self.retainer is None:
+            return Plan(Outcome(changes=Changes()), None)
+
+        return await self._plan(
+            self._retain(self.retainer, [Batch(dict(enumerate(solutions)), query)])
+        )
+
+    async def retain_batches(
+        self, batches: Sequence[Batch[Any, V]], dry_run: bool = False
+    ) -> Outcome[K, V]:
+        """Stores the solutions of many queries in one run, see `retain`.
+
+        The retainer plans them at once, so a solution that duplicates one of an earlier batch is merged into it,
+        and the changes are one mutation of the case base, so a failure stores none of them.
+
+        Args:
+            batches: The solutions with the query they solve, such as `Batch({0: solution}, query)`.
+            dry_run: Plan without changing the case base, the configuration may enforce it.
+
+        Raises:
+            cbrkit.errors.Refused: If a batch holds more solutions than the maximal limit,
+                or comparing graph solutions with the stored cases compares more node pairs than the limits allow.
+        """
+        if self.retainer is None:
+            return Outcome(changes=Changes())
+
+        return await self._write(self._retain(self.retainer, batches), dry_run)
+
+    def _retain(
+        self, retainer: Retainer[Any, V], batches: Sequence[Batch[Any, V]]
+    ) -> _Job[K, V]:
+        """The job that stores the solutions of batches."""
+        if any(len(batch.casebase) > self.limits.max_limit for batch in batches):
+            raise Refused("A batch holds more solutions than the maximal limit")
+
+        def plan(stored: Casebase[K, V]) -> Changes[K, V]:
+            self._check_cost(
+                stored, [case for batch in batches for case in batch.casebase.values()]
+            )
+
+            return retainer.plan(stored, batches)
+
+        # nothing is compared with the stored cases without a duplicate check, so the storage is not read
+        return _Job(plan, reads=retainer.duplicate is not None)
+
+    def _maintain(
+        self, maintainer: Maintainer[Any, V], uses: Mapping[K, int] | None
+    ) -> _Job[K, V]:
+        """The job that maintains the case base."""
+
+        def plan(stored: Casebase[K, V]) -> Changes[K, V]:
+            return maintainer.plan(stored, uses)
+
+        return _Job(plan)
+
     async def maintain(
-        self, uses: Mapping[Key, int] | None = None, dry_run: bool = False
-    ) -> Outcome[V]:
+        self, uses: Mapping[K, int] | None = None, dry_run: bool = False
+    ) -> Outcome[K, V]:
         """Reviews the stored cases and restores the case base, outside the CBR cycle and without a query.
 
         The changes merge or remove duplicates, remove inconsistent cases,
@@ -382,41 +830,79 @@ class System[V]:
 
         Args:
             uses: How often every case was used, which decides between cases of equal competence.
-            dry_run: Plan without changing the case base, the configuration may enforce it.
+            dry_run: Plan without changing the case base, the configuration may enforce it, see `plan_maintain`.
 
-        Without a maintain section, nothing changes.
+        Without a maintainer, nothing changes.
         """
-        if self._bound.maintain is None:
-            return await self._outcome(changes=Changes())
+        if self.maintainer is None:
+            return Outcome(changes=Changes())
 
-        if uses is not None:
-            # JSON object keys are strings, so they are matched with the stored keys as text
-            keys = {str(key): key for key in await self.storage.get_index()}
-            uses = {keys.get(str(key), key): count for key, count in uses.items()}
+        return await self._write(self._maintain(self.maintainer, uses), dry_run)
 
-        changes = await self._changes(
-            self._bound.phase(self._bound.maintain),
-            dry_run or self.config.limits.dry_run,
-            uses,
-        )
+    async def plan_maintain(self, uses: Mapping[K, int] | None = None) -> Plan[K, V]:
+        """Plans `maintain` without changing the case base, so a person can review the changes before `apply` makes exactly these.
 
-        return await self._outcome(changes=changes)
+        Args:
+            uses: How often every case was used, which decides between cases of equal competence.
+        """
+        if self.maintainer is None:
+            return Plan(Outcome(changes=Changes()), None)
+
+        return await self._plan(self._maintain(self.maintainer, uses))
+
+    def _forget(self, select: Callable[[V], bool], reason: str) -> _Job[K, V]:
+        """The job that removes the stored cases that a predicate selects."""
+
+        def plan(stored: Casebase[K, V]) -> Changes[K, V]:
+            return Changes(
+                items=tuple(
+                    Remove(key=key, reason=reason)
+                    for key, case in stored.items()
+                    if select(case)
+                )
+            )
+
+        return _Job(plan)
+
+    async def forget(
+        self, select: Callable[[V], bool], reason: str, dry_run: bool = False
+    ) -> Outcome[K, V]:
+        """Removes the stored cases that a predicate selects, such as those of a user who asked to be forgotten.
+
+        The changes follow no rule of case-based reasoning, so the reason says why.
+        If another run changes the case base in the meantime, the run is planned again.
+
+        Args:
+            select: Whether a stored case is removed.
+            reason: Why the cases are removed.
+            dry_run: Plan without changing the case base, the configuration may enforce it, see `plan_forget`.
+        """
+        return await self._write(self._forget(select, reason), dry_run)
+
+    async def plan_forget(self, select: Callable[[V], bool], reason: str) -> Plan[K, V]:
+        """Plans `forget` without changing the case base, so a person can review the changes before `apply` makes exactly these.
+
+        Args:
+            select: Whether a stored case is removed.
+            reason: Why the cases are removed.
+        """
+        return await self._plan(self._forget(select, reason))
 
     async def cycle(
         self,
         query: V | None = None,
-        key: Key | None = None,
+        key: K | None = None,
         limit: int | None = None,
         explain: bool = False,
         dry_run: bool = False,
-    ) -> Outcome[V]:
+    ) -> Outcome[K, V]:
         """Runs the cycle for a query or a stored case: retrieves cases, then reuses, revises, and retains them as configured.
 
         The hits are the cases of the last phase before retain, ranked and scored by it.
-        Only a reuse section turns retrieved cases into solutions of the query,
+        Only a reuse phase turns retrieved cases into solutions of the query,
         so the solutions it proposes, one by default, and revise accepts are retained
-        if the specification has both a reuse and a retain section (`Config.cycle_retains`),
-        leaving out those that reuse passed on unchanged, such as by a null adaptation (`cbrkit.retain.changed`),
+        if the system has both a reuser and a retainer,
+        leaving out those that reuse passed on unchanged, such as by a null adaptation,
         and the changes are those of that retain run.
 
         Args:
@@ -429,24 +915,84 @@ class System[V]:
         Raises:
             cbrkit.errors.Refused: If neither or both of query and key are given, the key is unknown,
                 or graphs compare more node pairs than the limits allow.
+            ValueError: If asked to explain without a configuration.
         """
-        casebase, query = await self._resolve(query, key)
-        steps = self._steps(limit, self._bound.reuse, self._bound.revise)
-        result = await run_query_async(casebase, query, *steps)
-        changes = None
+        measure = self._measure(reuse=True, revise=True) if explain else None
+        found = await self._search(query, key, limit, *self._phases(revise=True))
+        outcome = await self._outcome(found.result, limit=limit, explain=measure)
 
-        if self._retainer is not None and self.config.cycle_retains:
-            changes = await self._store(
-                self._retainer,
-                changed(result.casebase, casebase),
-                query,
-                dry_run,
-                casebase,
-            )
+        if self.reuser is None or self.retainer is None or not self.writable:
+            return outcome
 
-        return await self._outcome(result, changes, _measure(steps[-1], explain))
+        # the retained solutions are the hits that differ from the retrieved case of their key
+        solutions = [
+            hit.value
+            for hit in outcome.hits
+            if hit.key not in found.retrieved or found.retrieved[hit.key] != hit.value
+        ]
+        stored = await self._write(
+            self._retain(
+                self.retainer, [Batch(dict(enumerate(solutions)), found.query)]
+            ),
+            dry_run,
+        )
 
+        return stored.model_copy(update={"hits": outcome.hits})
 
-def _measure[V](phase: Phase, explain: bool) -> Measure[V, Any] | None:
-    """The measure that scored the cases of a phase, if they are to be explained."""
-    return phase.measure if explain else None
+    async def apply(self, plan: Plan[K, V]) -> Outcome[K, V]:
+        """Applies the changes of a plan of retain, maintain, or forget exactly as planned, such as after a person approved them.
+
+        Unlike a run that is not dry, which plans again if another run changed the case base in the meantime,
+        the case base must still hold the cases that the changes were planned on, see `Plan.snapshot`.
+
+        Args:
+            plan: The plan, see `plan_retain`, `plan_maintain`, and `plan_forget`.
+
+        Returns:
+            The outcome with the applied changes, which carry the keys of the added cases.
+
+        Raises:
+            ValueError: If the plan is applied already.
+            cbrkit.errors.Refused: If the limits enforce a dry run.
+            cbrkit.errors.Conflict: If the case base changed since the changes were planned, then nothing is written.
+
+        Examples:
+            >>> import asyncio
+            >>> from cbrkit.indexable import InMemory
+            >>> from cbrkit.retain import Retainer
+            >>> from cbrkit.retrieve import Retriever
+            >>> from cbrkit.sim.generic import Equality
+            >>> system = System(
+            ...     storage=InMemory({0: "a"}, key_type=int),
+            ...     retriever=Retriever(measure=Equality()),
+            ...     retainer=Retainer(measure=Equality(), duplicate=1.0),
+            ... )
+            >>> plan = asyncio.run(system.plan_retain("b", ["b"]))
+            >>> _ = asyncio.run(system.retain("c", ["c"]))
+            >>> asyncio.run(system.apply(plan))
+            Traceback (most recent call last):
+            ...
+            cbrkit.errors.Conflict: The cases changed since the mutation was planned
+            >>> plan = asyncio.run(system.plan_retain("b", ["b"]))
+            >>> [(change.op, change.key) for change in asyncio.run(system.apply(plan)).changes.items]
+            [('add', 2)]
+        """
+        if plan.applied:
+            raise ValueError("The plan is applied already")
+
+        if self.limits.dry_run:
+            raise Refused("The limits enforce a dry run")
+
+        if plan.outcome.changes is None:
+            raise ValueError("The plan has no changes")
+
+        plan.applied = True
+
+        try:
+            changes = await apply(self._storage(), plan.outcome.changes, plan.snapshot)
+        except BaseException:
+            plan.applied = False
+
+            raise
+
+        return Outcome(hits=plan.outcome.hits, changes=changes)

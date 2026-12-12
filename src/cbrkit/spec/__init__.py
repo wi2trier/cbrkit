@@ -8,7 +8,7 @@ and the JSON Schema of the sidecar is derived from the measure classes and their
 Each decision records its provenance by the JSON pointer of its measure:
 a `heuristic`, an `llm` with its model, or a `user`, together with a short reason.
 Hosts keep the configuration as a JSON sidecar next to the case base
-(`<name>.cbrkit.json`), one of the `cbrkit.io.Companion` files of a case base besides its embedding cache and its lock.
+(`<name>.cbrkit.json`), one of the `cbrkit.io.Companion` files of a case base besides its embedding cache.
 Sidecars are UTF-8 JSON with sorted keys, an indent of two spaces, LF line endings, and a trailing newline.
 Case bases are read and written by `cbrkit.io`, which also describes how one is stored (`cbrkit.io.Source`).
 
@@ -16,14 +16,18 @@ Functions:
 - `infer` gives the configuration of a case base: heuristic decisions for its elements,
   added to those of a saved configuration without rewriting them.
 - `bind` binds the embedders and language models of the host to a configuration,
-  whose `Config.steps` are the phases of the cycle and whose `Config.phase` fills the measure into a phase,
+  whose phases a `cbrkit.system.System` runs,
   and `providers` completes the functions of the host by the providers section.
 - `read`, `write`, and `dumps` read and write sidecars, `Config.model_validate_json` parses one,
   and `Config.model_json_schema` exports its JSON Schema.
 - `refine` lets a bound `cbrkit.sim.llm.LanguageModel` refine decisions,
   choosing from the deterministic leaf measures of `leaves` with validation and fallback,
   and `mark_user` records the decisions that a user changed in an edited configuration.
-- `case_model` derives the Pydantic model of the cases from the measures.
+- `case_model` derives the Pydantic model of the cases from the measures,
+  which declare the type of their values with `ValueTypedFunc` and describe the values they have observed with `ObservingFunc`.
+- `normalize_query` leaves the blank attributes (`blank`: null, empty, or whitespace text) out of a query
+  and refuses unknown ones, which `cbrkit.system.System` applies to every query,
+  while the query model only leaves out the blank attributes.
 
 Modules:
 - `_config`: the sidecar model `Config` with its sections, its file I/O, `providers`, and `bind`.
@@ -65,15 +69,17 @@ and a proposal that fails, leaves `[0, 1]`, or does not rate equal values as ful
 which keeps the previous decision.
 
 Sections of the sidecar besides `source` and `measure`, each optional:
-- `retrieve`: the number of cases of a request and the minimal similarity.
-- `reuse`: an `adaptation` of `cbrkit.adapt` by its kind, such as `attribute_value` or the `rewrite`
-  of a language model, scored by the measure of the configuration unless it names another one.
+- `retrieve`: any of `cbrkit.retrieve.RETRIEVERS` by its `kind`, a `retriever` by default,
+  with the number of cases of a request and the minimal similarity.
+- `reuse`: an `adaptation` of `cbrkit.adapt` by its kind, such as `attribute_value_adaptation` or the `rewrite`
+  of a language model, scored by a measure of its own.
 - `revise`: a required `measure` of the quality of solutions, such as the `critique` of a language model,
   the `min_similarity` of an accepted solution, and an optional `repair` of the failing ones.
-- `retain`: stores accepted solutions, leaving out or merging those that `duplicate` a stored case.
+- `retain`: the `cbrkit.retain.Retainer` that stores accepted solutions, leaving out or merging those that `duplicate` a stored case.
 - `maintain`: reviews and restores the case base outside the cycle.
 - `limits`: the largest number of cases of a request, a budget of compared graph nodes,
-  and a `dry_run` that only plans the changes of retain and maintenance runs.
+  a `dry_run` that only plans the changes of retain and maintenance runs,
+  and the bounds of the case base that `cbrkit.system.load` loads, which a host tightens with `Limits.capped`.
 - `providers`: Pydantic AI model names of the `embedders` and language `models`,
   such as `openai:text-embedding-3-small`, with keys from the environment variables of the providers.
 
@@ -81,6 +87,8 @@ Besides the measure, `infer` fills the sections that need no decision about the 
 retrieve, reuse by a null adaptation that proposes the most similar case as it is, and retain for writable sources,
 while revise and maintain stay off.
 A section that is None turns its phase off, and without `retain` and `maintain` the case base is never written.
+Every section carries and serializes the measure it compares with, which `infer` sets to the measure of the configuration,
+so editing the sidecar by hand changes one phase at a time, and `Config.with_measure` replaces all of them in Python.
 
 Example:
     >>> import cbrkit
@@ -94,7 +102,7 @@ Example:
     >>> config.measure.attributes["price"]
     Linear(max_distance=18000.0, min_distance=0.0)
     >>> query = {"price": 21000, "fuel": "Petrol"}
-    >>> result = cbrkit.cycle.run_query(cases, query, config.phase(config.retrieve))
+    >>> result = cbrkit.cycle.run_query_sync(cases, query, config.retrieve)
     >>> result.ranking[:2]
     ('a', 'c')
     >>> explanation = cbrkit.sim.explain(cases["a"], query, result.similarities["a"], config.measure)
@@ -102,13 +110,12 @@ Example:
     ['price', 'fuel']
 """
 
-from ._cases import case_model
+from ._cases import ObservingFunc, ValueTypedFunc, blank, case_model, normalize_query
 from ._config import (
     Config,
     Embedders,
     Limits,
     Models,
-    Phase,
     Provenance,
     Providers,
     bind,
@@ -125,16 +132,19 @@ __all__ = [
     "Embedders",
     "Limits",
     "Models",
-    "Phase",
+    "ObservingFunc",
     "Provenance",
     "Providers",
     "Rejection",
+    "ValueTypedFunc",
     "bind",
+    "blank",
     "case_model",
     "dumps",
     "infer",
     "leaves",
     "mark_user",
+    "normalize_query",
     "providers",
     "read",
     "refine",

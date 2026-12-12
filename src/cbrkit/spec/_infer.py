@@ -1,11 +1,11 @@
 """Deterministic profiling of case bases, heuristic decisions, and merging with existing decisions."""
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Mapping
+from copy import replace
+from dataclasses import dataclass, field
 from datetime import timedelta
-from functools import cache
-from typing import Any, cast
+from typing import Any
 
 from ..adapt.generic import Null
 from ..helpers import format_number
@@ -24,9 +24,9 @@ from ..sim.graphs import AnyElement, SameAttribute, SemanticEdge
 from ..sim.graphs.lap import LAP
 from ..sim.numbers import Linear
 from ..sim.strings import Levenshtein, Ngram
-from ..sim.taxonomy import SerializedTaxonomyNode, Taxonomy
+from ..sim.taxonomy import Taxonomy
 from ..sim.wrappers import AttributeTable
-from ..typing import AnySimFunc, Casebase
+from ..typing import Casebase, PairFunc
 from ._config import Config, Provenance
 from ._profile import Profile, fingerprint, profile
 from .pointer import escape, get
@@ -37,24 +37,10 @@ ID_TOKENS = frozenset({"id", "uuid", "guid", "url", "uri", "href", "email"})
 """Name tokens marking identifiers, which say nothing about similarity."""
 MAX_CATEGORIES = 20
 MAX_SHORT_LENGTH = 40
-BPMN_KEPT = frozenset({"type", "name", "lane", "pool", "condition"})
+BPMN_KEPT = frozenset(
+    {"type", "name", "event", "agent", "gatewayDirection", "lane", "pool", "condition"}
+)
 """BPMN attributes with domain meaning, all others are technical."""
-
-
-@cache
-def _bpmn_taxonomy() -> SerializedTaxonomyNode:
-    """Hierarchy of the BPMN element types of the nodes of `cbrkit.model.graph.from_bpmn`, derived from the BPMN schemas."""
-    from ..model.graph._bpmn_types import BpmnHierarchy, bpmn_hierarchy
-
-    def taxonomy(hierarchy: BpmnHierarchy) -> SerializedTaxonomyNode:
-        name, children = hierarchy
-
-        return SerializedTaxonomyNode(
-            name=name,
-            children=[taxonomy(child) if child[1] else child[0] for child in children],
-        )
-
-    return taxonomy(bpmn_hierarchy())
 
 
 def _tokens(name: str) -> set[str]:
@@ -67,7 +53,7 @@ def _tokens(name: str) -> set[str]:
 class _Choice:
     """A measure for an element of the case base with the decisions taken for it."""
 
-    measure: AnySimFunc[Any, Any]
+    measure: PairFunc[Any, Any]
     provenance: Provenance
     weight: float = 1.0
     nested: Mapping[str, Provenance] = field(default_factory=dict)
@@ -83,7 +69,7 @@ class _Choice:
 
 
 def _leaf(
-    measure: AnySimFunc[Any, Any], reason: str, element: str, weight: float = 1.0
+    measure: PairFunc[Any, Any], reason: str, element: str, weight: float = 1.0
 ) -> _Choice:
     return _Choice(measure, Provenance(reason=reason, element=element), weight)
 
@@ -124,9 +110,7 @@ def _ignored(p: Profile, name: str) -> str | None:
 
 
 def _decide(p: Profile, name: str, embedder: str | None, element: str) -> _Choice:
-    def leaf(
-        measure: AnySimFunc[Any, Any], reason: str, weight: float = 1.0
-    ) -> _Choice:
+    def leaf(measure: PairFunc[Any, Any], reason: str, weight: float = 1.0) -> _Choice:
         return _leaf(measure, reason, element, weight)
 
     if reason := _ignored(p, name):
@@ -205,19 +189,32 @@ def _excluded(choice: _Choice, reason: str) -> _Choice:
     )
 
 
-def _bpmn(choice: _Choice, typed: bool) -> _Choice:
+def _bpmn(choice: _Choice, *, flow: bool = False, typed: bool = False) -> _Choice:
+    """Keeps the BPMN attributes with domain meaning, the semantic ones by their measure, `typed` with the type hierarchy."""
+    from ..sim.graphs.bpmn import EDGE_ATTRIBUTES, NODE_ATTRIBUTES, bpmn_taxonomy
+
     if choice.attributes is None:
         return choice
 
+    attributes = EDGE_ATTRIBUTES if flow else NODE_ATTRIBUTES
     updates = {
         name: _excluded(value, "technical BPMN attribute")
         for name, value in choice.attributes.items()
         if name not in BPMN_KEPT
+    } | {
+        name: _leaf(
+            attribute.measure,
+            attribute.reason,
+            choice.attributes[name].provenance.element,
+            attribute.weight,
+        )
+        for name, attribute in attributes.items()
+        if name in choice.attributes
     }
 
     if typed and "type" in choice.attributes:
         updates["type"] = _leaf(
-            Taxonomy(taxonomy=_bpmn_taxonomy(), default=0.0),
+            Taxonomy(taxonomy=bpmn_taxonomy(), default=0.0),
             "BPMN element type hierarchy",
             choice.attributes["type"].provenance.element,
         )
@@ -230,9 +227,23 @@ def _is_bpmn(p: Profile) -> bool:
     if p.node_type != "type":
         return False
 
-    from ..model.graph._bpmn_types import BPMN_NODES, bpmn_class
+    from ..model.graph import BPMN_NODES, bpmn_class
 
     return all(issubclass(bpmn_class(key), BPMN_NODES) for key in p.node_types)
+
+
+def _exclude(choice: _Choice, names: Collection[str], reason: str) -> _Choice:
+    """Excludes attributes that say nothing about similarity, unless that leaves no weighted attribute, since such a measure scores nothing."""
+    attributes = choice.attributes or {}
+    weighted = {name for name, value in attributes.items() if value.weight > 0}
+    excluded = weighted & set(names)
+
+    if not excluded or excluded == weighted:
+        return choice
+
+    return _adjust(
+        choice, {name: _excluded(attributes[name], reason) for name in excluded}
+    )
 
 
 def _graph_decision(p: Profile, embedder: str | None, element: str) -> _Choice:
@@ -245,22 +256,12 @@ def _graph_decision(p: Profile, embedder: str | None, element: str) -> _Choice:
 
     for key, value in p.node_types.items():
         choice = _decide(value, key, embedder, f"{element}/node_types/{escape(key)}")
-
-        if (
-            node_type is not None
-            and choice.attributes
-            and node_type in choice.attributes
-        ):
-            choice = _adjust(
-                choice,
-                {
-                    node_type: _excluded(
-                        choice.attributes[node_type], "constant within a node type"
-                    )
-                },
-            )
-
-        node_types[key] = _bpmn(choice, False) if bpmn else choice
+        choice = _bpmn(choice) if bpmn else choice
+        node_types[key] = _exclude(
+            choice,
+            [] if node_type is None else [node_type],
+            "constant within a node type",
+        )
 
     edge = (
         _decide(p.edge, "edge", embedder, f"{element}/edge")
@@ -269,13 +270,13 @@ def _graph_decision(p: Profile, embedder: str | None, element: str) -> _Choice:
     )
 
     if bpmn:
-        node = _bpmn(node, True)
-        edge = edge and _bpmn(edge, False)
+        node = _bpmn(node, typed=True)
+        edge = edge and _bpmn(edge, flow=True)
 
     nested: dict[str, Provenance] = {}
 
     if node_type is not None and node_types:
-        node_measure: AnySimFunc[Any, Any] = AttributeTable(
+        node_measure: PairFunc[Any, Any] = AttributeTable(
             attribute=node_type,
             entries={key: value.measure for key, value in node_types.items()},
             fallback=node.measure,
@@ -291,18 +292,27 @@ def _graph_decision(p: Profile, embedder: str | None, element: str) -> _Choice:
     if edge is not None:
         nested |= edge.pointers("/edge_measure/value_measure")
 
-    return _Choice(
-        LAP(
+    edge_measure = edge.measure if edge is not None else None
+
+    if bpmn:
+        from ..sim.graphs.bpmn import graph
+
+        measure = graph(node_measure, edge_measure)
+    else:
+        measure = LAP(
             node_measure=node_measure,
-            edge_measure=SemanticEdge(
-                value_measure=edge.measure if edge is not None else None
-            ),
+            edge_measure=SemanticEdge(value_measure=edge_measure),
             node_matcher=SameAttribute(attribute=node_type)
-            if node_type is not None and not bpmn
+            if node_type is not None
             else AnyElement(),
-        ),
+        )
+
+    return _Choice(
+        measure,
         Provenance(
-            reason="BPMN graph mapped with LAP" if bpmn else "graph mapped with LAP",
+            reason="BPMN graph mapped with QAP, large ones with LAP"
+            if bpmn
+            else "graph mapped with LAP",
             element=element,
         ),
         nested=nested,
@@ -325,8 +335,8 @@ def infer(
     and retain, which stores every solution, if the source is writable.
     Revise and maintain need thresholds that only the domain decides, so they stay off.
 
-    A saved configuration is returned as it is while the shape of the cases is unchanged,
-    otherwise it gets the heuristic decisions for the elements it lacks.
+    A saved configuration is returned as it is while the shape of the cases and the source are unchanged,
+    otherwise it gets the given source and the heuristic decisions for the elements it lacks.
     Its existing decisions are never rewritten, whatever their source,
     and measures whose kind changed keep the saved one.
     Elements that no longer occur are kept and marked as `absent`, which does not
@@ -335,15 +345,17 @@ def infer(
 
     Args:
         casebase: The cases, plain Python records or cbrkit graphs.
-        source: How the case base is stored, needed without a saved configuration, whose source is kept.
+        source: How the case base is stored, needed without a saved configuration, whose source is kept if None.
         saved: The configuration of the sidecar, if there is one.
         embedder: Name of the host embedder for long texts, n-grams are used if None.
+            It applies to the elements that a saved configuration lacks.
         samples: Number of distinct sample values kept per element while profiling.
         type_attribute: Attribute of the node values of graphs that holds their type,
             whose nodes are compared per type.
 
     Raises:
-        ValueError: If neither a source nor a saved configuration is given.
+        ValueError: If neither a source nor a saved configuration is given,
+            or the embedder is used by no decision of a saved configuration.
 
     Examples:
         >>> config = infer({1: {"id": 1, "price": 10.0}, 2: {"id": 2, "price": 30.0}}, Source(format="csv"))
@@ -357,25 +369,36 @@ def infer(
         >>> list(merged.measure.attributes), merged.provenance["/attributes/id"].absent
         (['id', 'price', 'fuel'], True)
     """
-    if saved is not None:
+    if source is None:
+        if saved is None:
+            raise ValueError(
+                "A case base without a saved configuration needs its source"
+            )
+
         source = saved.source
-    elif source is None:
-        raise ValueError("A case base without a saved configuration needs its source")
 
     p = profile(casebase.values(), samples, type_attribute)
     shape = fingerprint(p)
 
-    if saved is not None and saved.fingerprint == shape:
+    if (
+        saved is not None
+        and saved.fingerprint == shape
+        and embedder is None
+        and source == saved.source
+    ):
         return saved
 
     choice = _decide(p, "", embedder, "")
+    choice = _exclude(
+        choice, [] if source.key_column is None else [source.key_column], "key column"
+    )
     inferred = Config(
         source=source,
         fingerprint=shape,
         measure=choice.measure,
         provenance=choice.pointers(),
-        reuse=Reuser(adaptation=Null()),
-        retain=Retainer() if source.writable else None,
+        reuse=Reuser(adaptation=Null(), measure=choice.measure),
+        retain=Retainer(measure=choice.measure) if source.writable else None,
     )
 
     return inferred if saved is None else _merge(saved, inferred)
@@ -388,20 +411,44 @@ def _add(old: Any, new: Any) -> Any:
         and isinstance(new, dict)
         and old.get("kind") == new.get("kind")
     ):
-        merged = cast(dict[str, Any], old)
-
         return {
-            **{key: _add(value, new.get(key)) for key, value in merged.items()},
-            **{key: value for key, value in new.items() if key not in merged},
+            **{key: _add(value, new.get(key)) for key, value in old.items()},
+            **{key: value for key, value in new.items() if key not in old},
         }
 
     return old
 
 
+def _embedders(tree: Any) -> set[str]:
+    """The names of the embedders that a serialized measure refers to."""
+    match tree:
+        case {"kind": "embedding", "embedder": str() as name}:
+            return {name}
+        case Mapping():
+            children = tree.values()
+        case list():
+            children = tree
+        case _:
+            return set()
+
+    return set().union(*map(_embedders, children))
+
+
 def _merge(existing: Config, inferred: Config) -> Config:
-    """Adds the elements of an inferred configuration that the existing one lacks, see `infer`."""
+    """Adds the elements of an inferred configuration that the existing one lacks, see `infer`.
+
+    Raises:
+        ValueError: If the inferred embedder is used by none of the merged decisions.
+    """
     old, new = existing.model_dump(mode="json"), inferred.model_dump(mode="json")
     measure = _add(old["measure"], new["measure"])
+
+    if unused := _embedders(new["measure"]) - _embedders(measure):
+        raise ValueError(
+            f"The saved decisions are kept, so the embedder {sorted(unused)} has no effect, "
+            "edit them or delete the sidecar"
+        )
+
     decisions = {
         pointer: {**value, "absent": pointer not in new["provenance"]}
         for pointer, value in old["provenance"].items()
@@ -411,11 +458,20 @@ def _merge(existing: Config, inferred: Config) -> Config:
         if pointer not in old["provenance"] and get(measure, pointer) is not None
     }
 
-    return type(existing).model_validate(
+    merged = type(existing).model_validate(
         old
         | {
+            "source": new["source"],
             "fingerprint": new["fingerprint"],
             "measure": measure,
             "provenance": decisions,
+        }
+    )
+
+    return existing.with_measure(merged.measure).model_copy(
+        update={
+            "source": merged.source,
+            "fingerprint": merged.fingerprint,
+            "provenance": merged.provenance,
         }
     )

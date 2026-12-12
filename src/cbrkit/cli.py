@@ -8,23 +8,23 @@ The documentation build renders the reference of every command below.
 .. include:: ../../cli.md
 """
 
-import asyncio
-import inspect
-import ipaddress
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
-import orjson
-import typer
 from pydantic import ValidationError
+from pydantic_core import to_json
 
 from . import io, spec
-from .errors import CbrkitError
-from .schema import parse_docstring
-from .system import System
-from .system.operations import OPERATIONS, operations
+from ._lazy import EXTRAS
+from .aio import run_sync
+from .errors import Error, MissingExtra
+from .system import OPERATIONS, Definition, System
+
+with EXTRAS.hint("The cbrkit command line"):
+    import typer
 
 __all__ = ["app"]
 
@@ -40,14 +40,42 @@ Casebase = Annotated[
 ]
 ConfigPath = Annotated[
     Path | None,
-    typer.Option("--config", help="Sidecar file, <casebase>.cbrkit.json by default."),
+    typer.Option(
+        "--config", exists=True, help="Sidecar file, <casebase>.cbrkit.json by default."
+    ),
 ]
 
 
-def _fail(message: str) -> typer.Exit:
-    typer.echo(f"Error: {message}", err=True)
+def _fail(message: str | BaseException) -> typer.Exit:
+    """Prints an error, with the notes of an exception, and exits with status 1."""
+    text = "\n".join([str(message), *getattr(message, "__notes__", ())])
+    typer.echo(f"Error: {text}", err=True)
 
     return typer.Exit(1)
+
+
+@contextmanager
+def _installed(feature: str) -> Generator[None]:
+    """Fails with the extra to install if an optional dependency of the feature is missing."""
+    try:
+        with EXTRAS.hint(feature):
+            yield
+    except MissingExtra as error:
+        raise _fail(error) from error
+
+
+def _load(casebase: Path, config: Path | None) -> System[Any, Any]:
+    sidecar = config or io.companion(casebase, "sidecar")
+
+    if not sidecar.exists():
+        raise _fail(
+            f"{sidecar} does not exist, write it with `cbrkit infer {casebase}`"
+        )
+
+    try:
+        return System.from_path(casebase, sidecar)
+    except (OSError, ValidationError, Error) as error:
+        raise _fail(error) from error
 
 
 def _read(request: str) -> str:
@@ -60,7 +88,7 @@ def _read(request: str) -> str:
     return request
 
 
-def _command(name: str) -> Callable[..., None]:
+def _command(definition: Definition) -> Callable[..., None]:
     def command(
         casebase: Casebase,
         request: Annotated[
@@ -72,30 +100,23 @@ def _command(name: str) -> Callable[..., None]:
         config: ConfigPath = None,
     ) -> None:
         try:
-            enabled = {
-                operation.__name__: operation
-                for operation in operations(System.load(casebase, config))
-            }
+            system = _load(casebase, config)
 
-            if name not in enabled:
-                raise _fail(f"the specification does not enable {name}")
-
-            operation = enabled[name]
+            operation = definition.bind(system)
             arguments = operation.request.model_validate_json(_read(request))
-            response = asyncio.run(operation(**dict(arguments)))
-        except (OSError, ValidationError, CbrkitError) as error:
-            raise _fail(str(error)) from error
+            response = run_sync(operation.run(arguments))
+        except (OSError, UnicodeDecodeError, ValidationError, Error) as error:
+            raise _fail(error) from error
 
         typer.echo(response.model_dump_json(indent=2))
 
     return command
 
 
-for _method in OPERATIONS:
-    app.command(
-        name=_method.__name__,
-        help=parse_docstring(inspect.getdoc(_method) or "")[0],
-    )(_command(_method.__name__))
+for _definition in OPERATIONS:
+    app.command(name=_definition.name, help=_definition.description)(
+        _command(_definition)
+    )
 
 
 @app.command()
@@ -113,12 +134,18 @@ def infer(
 ) -> None:
     """Infers the measure of a case base and writes or merges its sidecar file."""
     try:
-        source = io.detect(casebase).model_copy(update={"key_column": key_column})
         path = io.companion(casebase, "sidecar")
         saved = spec.read(path) if path.exists() else None
+
+        # a saved source stays unless the user names a key column
+        if saved is not None and key_column is None:
+            source, given = saved.source, None
+        else:
+            source = given = io.detect(casebase, key_column=key_column)
+
         config = spec.infer(
             io.load(casebase, source),
-            source,
+            given,
             saved,
             embedder=embedder,
             samples=samples,
@@ -126,8 +153,8 @@ def infer(
 
         if config != saved:
             spec.write(path, config)
-    except (OSError, ValidationError, CbrkitError) as error:
-        raise _fail(str(error)) from error
+    except (OSError, ValidationError, Error) as error:
+        raise _fail(error) from error
 
     typer.echo(path)
 
@@ -139,21 +166,12 @@ def schema(
     ] = None,
 ) -> None:
     """Prints the JSON Schema of sidecar files."""
-    schema = orjson.dumps(
-        spec.Config.model_json_schema(), option=orjson.OPT_INDENT_2
-    ).decode()
+    schema = to_json(spec.Config.model_json_schema(), indent=2).decode()
 
     if output is None:
         typer.echo(schema)
     else:
         output.write_text(schema)
-
-
-def _loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return host == "localhost"
 
 
 @app.command()
@@ -174,46 +192,59 @@ def serve(
     mcp: Annotated[
         bool, typer.Option(help="Serve MCP at /mcp, requires the mcp extra.")
     ] = True,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="Host name besides the loopback addresses that requests may use, such as that of a reverse proxy, any for a public address by default."
+        ),
+    ] = None,
     insecure: Annotated[
         bool,
         typer.Option(
             help="Allow a public address or write operations without a token."
         ),
     ] = False,
+    max_concurrent: Annotated[
+        int,
+        typer.Option(help="Most requests that run operations at once, others wait."),
+    ] = 32,
 ) -> None:
     """Serves the operations over REST and MCP, requires the api extra."""
-    import uvicorn
+    with _installed("cbrkit serve"):
+        import uvicorn
 
-    from .system.api import LOOPBACK_HOSTS
-    from .system.api import app as api
+        from .system.api import app as api
+        from .system.api import loopback
 
-    try:
-        system = System.load(casebase, config)
-    except (OSError, ValidationError, CbrkitError) as error:
-        raise _fail(str(error)) from error
+    system = _load(casebase, config)
 
     # An empty token would accept the bare `Bearer ` header, so it is none.
     token = token or None
 
-    if token is None and not insecure:
-        if not _loopback(host):
-            raise _fail("a public address needs --token or --insecure")
+    if token is None and not insecure and not loopback(host):
+        raise _fail("a public address needs --token or --insecure")
 
-        if system.config.writes:
-            raise _fail("write operations need --token or --insecure")
+    with _installed("The MCP server of `cbrkit serve` (disable it with --no-mcp)"):
+        try:
+            application = api(
+                system,
+                token,
+                max_body,
+                allowed_host or [host if loopback(host) else "*"],
+                mcp,
+                insecure,
+                max_concurrent,
+            )
+        except ValueError as error:
+            raise _fail(error) from error
 
-    hosts = LOOPBACK_HOSTS if _loopback(host) else ("*",)
-    uvicorn.run(api(system, token, max_body, hosts, mcp), host=host, port=port)
+    uvicorn.run(application, host=host, port=port)
 
 
 @app.command("mcp")
 def mcp_stdio(casebase: Casebase, config: ConfigPath = None) -> None:
     """Serves the operations as MCP tools over stdio, requires the mcp extra."""
-    from .system.mcp import server
+    with _installed("cbrkit mcp"):
+        from .system.mcp import server
 
-    try:
-        system = System.load(casebase, config)
-    except (OSError, ValidationError, CbrkitError) as error:
-        raise _fail(str(error)) from error
-
-    server(system).run(show_banner=False)
+    server(_load(casebase, config)).run(show_banner=False)

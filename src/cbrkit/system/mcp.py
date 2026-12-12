@@ -1,4 +1,4 @@
-"""MCP server of a system, one tool per function of `cbrkit.system.operations.operations`.
+"""MCP server of a system, one tool per function of `cbrkit.system.operations`.
 
 Requires the `mcp` extra.
 Tool names, descriptions, schemas, and annotations come from the operations,
@@ -7,36 +7,46 @@ and the resource `cbrkit://config` holds the specification like `GET /config` of
 Error details are masked, except for refused operations and conflicting retain and maintenance runs.
 
 Example:
-    >>> server(System.load("cases.csv")).run()  # doctest: +SKIP
+    >>> server(System.from_path("cases.csv")).run()  # doctest: +SKIP
 """
 
+from collections.abc import Iterable
 from typing import Any
 
-from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
-from fastmcp.resources import TextResource
-from fastmcp.tools import FunctionTool, ToolResult
-from mcp_types import ToolAnnotations
-from pydantic import AnyUrl
+from pydantic import AnyUrl, BaseModel
 
+from .._lazy import EXTRAS
 from ..errors import Conflict, Refused
 from ..spec import dumps
+from ._operations import Operation, operations
 from .core import System
-from .operations import operations
+
+with EXTRAS.hint("cbrkit.system.mcp"):
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+    from fastmcp.resources import TextResource
+    from fastmcp.tools import FunctionTool, ToolResult
+    from mcp_types import ToolAnnotations
 
 __all__ = ["server"]
 
-INSTRUCTIONS = """\
-Case-based reasoning over one case base: retrieve similar cases for a query,
-reuse and revise them into solutions, and retain accepted solutions if the case base allows it.
-Maintaining the case base is a separate tool outside this cycle that needs no query.
-Every result has the same shape: hits and the changes of a retain or maintenance run with the reason of every change.
+
+def _instructions(enabled: Iterable[Operation]) -> str:
+    """The instructions of a server whose tools are the enabled operations, each told by the first line of its description."""
+    tools = "\n".join(
+        f"- {operation.name}: {operation.summary}" for operation in enabled
+    )
+
+    return f"""\
+Case-based reasoning over one case base with these tools:
+{tools}
+Every result but the description has the same shape: hits and the changes of a run that writes the case base with the reason of every change.
 The resource cbrkit://config holds the specification with the language models that produce the results.
 The input schema of every tool lists the attributes of cases and queries."""
 
 
 class _OperationTool(FunctionTool):
-    """Reports refused operations and conflicting runs to the client, unlike other errors."""
+    """Reports refused operations and conflicting runs to the client, unlike other errors, and returns the cases as stored."""
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         try:
@@ -44,8 +54,12 @@ class _OperationTool(FunctionTool):
         except (Refused, Conflict) as error:
             raise ToolError(str(error)) from error
 
+    def convert_result(self, raw_value: BaseModel) -> ToolResult:
+        # the cases are as stored, so they serialize as they are rather than as the declared model
+        return ToolResult(structured_content=raw_value.model_dump(mode="json"))
 
-def server(system: System[Any]) -> FastMCP:
+
+def server(system: System[Any, Any]) -> FastMCP:
     """An MCP server with the operations that the specification of a system enables.
 
     Run it over stdio with `server(system).run()`,
@@ -54,9 +68,10 @@ def server(system: System[Any]) -> FastMCP:
     Args:
         system: The system that runs the operations.
     """
+    enabled = operations(system)
     tools = [
         _OperationTool.from_function(
-            operation,
+            operation.function,
             annotations=ToolAnnotations(
                 read_only_hint=operation.read_only,
                 destructive_hint=operation.destructive,
@@ -64,11 +79,11 @@ def server(system: System[Any]) -> FastMCP:
                 open_world_hint=False,
             ),
         )
-        for operation in operations(system)
+        for operation in enabled
     ]
     mcp = FastMCP(
         "cbrkit",
-        instructions=INSTRUCTIONS,
+        instructions=_instructions(enabled),
         tools=tools,
         mask_error_details=True,
         strict_input_validation=True,
@@ -80,7 +95,7 @@ def server(system: System[Any]) -> FastMCP:
             description="The specification that every tool follows,"
             " with the language models of the providers that produce the results.",
             mime_type="application/json",
-            text=dumps(system.config),
+            text=dumps(system.specification),
         )
     )
 

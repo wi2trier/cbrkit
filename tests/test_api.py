@@ -1,5 +1,7 @@
 """REST API of a system, in process without any network."""
 
+import asyncio
+
 import pytest
 
 import cbrkit
@@ -10,10 +12,14 @@ from cbrkit.system import System
 pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
-from cbrkit.system.api import app
+from cbrkit.system.api import _Limit, app
 
 CASES = {0: {"price": 10.0, "fuel": "petrol"}, 1: {"price": 20.0, "fuel": "diesel"}}
+
+
+MEASURE = spec.infer(CASES, cbrkit.io.Source(format="csv")).measure
 
 
 def client(token: str | None = None, **sections) -> TestClient:
@@ -23,12 +29,37 @@ def client(token: str | None = None, **sections) -> TestClient:
 
     return TestClient(
         app(
-            System(config=config, storage=cbrkit.indexable.InMemory(CASES)),
+            System.from_config(config, cbrkit.indexable.InMemory(CASES, key_type=int)),
             token=token,
             max_body=200,
+            insecure=token is None,
         ),
+        base_url="http://localhost",
         raise_server_exceptions=False,
     )
+
+
+def test_writes_need_a_token_and_a_json_body():
+    with pytest.raises(ValueError, match="token"):
+        app(
+            System.from_config(
+                spec.infer(CASES, cbrkit.io.Source(format="csv")),
+                cbrkit.indexable.InMemory(CASES, key_type=int),
+            )
+        )
+
+    api = client(maintain=cbrkit.maintain.Maintainer(measure=MEASURE))
+
+    # what a page of another origin sends without a preflight
+    assert api.post("/maintain").status_code == 422
+    assert (
+        api.post(
+            "/maintain", content=b"{}", headers={"Content-Type": "text/plain"}
+        ).status_code
+        == 422
+    )
+    assert api.post("/maintain", json={"dry_run": True}).status_code == 200
+    assert api.post("/describe").status_code == 200
 
 
 def test_routes_follow_the_specification():
@@ -59,7 +90,11 @@ def test_graphs_are_validated_and_serialized_by_pydantic():
     }
     config = spec.infer(graphs, cbrkit.io.Source(format="json", graphs=True))
     api = TestClient(
-        app(System(config=config, storage=cbrkit.indexable.InMemory(graphs)))
+        app(
+            System.from_config(config, cbrkit.indexable.InMemory(graphs, key_type=str)),
+            insecure=True,
+        ),
+        base_url="http://localhost",
     )
     query = {"nodes": {"x": {"type": "t", "v": 4.0}}}
     hit = api.post("/retrieve", json={"query": query, "limit": 1}).json()["hits"][0]
@@ -76,7 +111,7 @@ def test_graphs_are_validated_and_serialized_by_pydantic():
 def test_token_and_hosts_are_checked():
     api = client(
         token="secret",
-        retain=cbrkit.retain.Retainer(),
+        retain=cbrkit.retain.Retainer(measure=MEASURE),
         limits=spec.Limits(dry_run=True),
     )
     body = {"query": {"price": 15}, "solutions": [{"price": 15, "fuel": "gas"}]}
@@ -107,8 +142,72 @@ def test_only_refusals_reach_the_client(
     def fail(*args: object) -> None:
         raise error
 
-    monkeypatch.setattr("cbrkit.system.core.run_query_async", fail)
-    response = client().post("/retrieve", json={"query": {}})
+    monkeypatch.setattr("cbrkit.system.core.run_query", fail)
+    response = client().post("/retrieve", json={"query": {"price": 1}})
 
     assert response.status_code == status
     assert ("internal" in response.text) is False
+
+
+async def test_requests_beyond_the_limit_wait():
+    running = peak = 0
+
+    async def operation(scope, receive, send):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b""}
+
+    async def send(message: Message) -> None:
+        return None
+
+    limited = _Limit(operation, asyncio.Semaphore(2))
+    scope = {"type": "http", "method": "POST"}
+    await asyncio.gather(*(limited(scope, receive, send) for _ in range(6)))
+
+    assert peak == 2
+
+    with pytest.raises(ValueError, match="one request"):
+        app(
+            System.from_config(
+                spec.infer(CASES, cbrkit.io.Source(format="csv")),
+                cbrkit.indexable.InMemory(CASES, key_type=int),
+            ),
+            insecure=True,
+            max_concurrent=0,
+        )
+
+
+def test_hosts_docs_and_missing_bodies():
+    api = client(token="secret")
+    system = System.from_config(
+        spec.infer(CASES, cbrkit.io.Source(format="csv")),
+        cbrkit.indexable.InMemory(CASES, key_type=int),
+    )
+    proxied = TestClient(
+        app(system, allowed_hosts=["proxy.example"], insecure=True),
+        base_url="http://proxy.example",
+    )
+
+    assert api.get("/docs").status_code == api.get("/openapi.json").status_code == 200
+    assert api.post("/describe").status_code == 401
+    assert (
+        api.post("/describe", headers={"Authorization": "Bearer secret"}).status_code
+        == 200
+    )
+    assert proxied.get("/health").status_code == 200
+
+    with pytest.raises(ValueError, match="wildcard"):
+        app(system, allowed_hosts=["proxy.*"], insecure=True)
+
+    for host, status in (
+        ("127.0.0.1:8000", 200),
+        ("[::1]:8000", 200),
+        ("localhost", 200),
+        ("proxy.example", 400),
+    ):
+        assert api.get("/health", headers={"Host": host}).status_code == status

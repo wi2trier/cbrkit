@@ -1,16 +1,26 @@
-"""A CBR system configured by a specification and served over REST, MCP, and the command line.
+"""A CBR system over the cases of a storage, configured by a specification or built from its phases, and served over REST, MCP, and the command line.
 
-`System` builds the phases of the CBR cycle from the sections of a `cbrkit.spec.Config`
-and serves the cases of a storage such as `cbrkit.io.FileStorage`.
-Its methods are the four phases retrieve, reuse, revise, and retain, the whole cycle,
+`System` holds the phases, any `cbrkit.typing.CbrFunc` for retrieve, reuse, and revise
+with a `cbrkit.retain.Retainer` and a `cbrkit.maintain.Maintainer`, over the cases of a storage such as `cbrkit.indexable.InMemory`.
+The cases are of any type, so a host builds a system for its own records directly from the phases without a specification,
+and `cbrkit.retain.Retainer.partition` and `cbrkit.maintain.Maintainer.partition` keep groups of cases apart,
+such as the runs that passed and those that failed on the same task.
+It reads only the cases of the hits with `get_cases` if the retriever searches the storage itself, such as `cbrkit.indexable.PgvectorRetriever`.
+`System.from_config` builds the phases from the sections of a `cbrkit.spec.Config`,
+which explanations by measure and `operations` need.
+Its methods are `describe`, which tells a caller the attributes of the case base with their measures, weights, values, and ranges (`Description`),
+the four phases retrieve, reuse, revise, and retain, the whole cycle,
 and the maintenance of the case base outside the cycle.
-The methods are asynchronous, and `cbrkit.system.operations.operations` turns them into plain typed async functions,
+A query of records leaves out the attributes with blank values, also in nested records, refuses unknown attributes naming them, and refuses an empty query,
+each message pointing to `describe`, and a stored solution with an unknown attribute is invalid, so retain never adds columns to the case base.
+The methods are asynchronous, and `operations` turns them into plain typed async functions,
 which drive the REST API (`cbrkit.system.api`, extra `api`), the MCP server (`cbrkit.system.mcp`, extra `mcp`),
 the `cbrkit` command line (extra `cli`), and the tools of agents alike,
 with descriptions and schemas taken from the docstrings and types of the methods.
-Every operation takes the query first if it needs one, which retrieve, reuse, and the cycle also take as the key of a stored case,
-and returns one envelope, `Outcome`:
-the hits with their detailed similarities, broken down on request (`explain`), and the changes of a retain or maintenance run.
+Every other operation takes the query first if it needs one, which retrieve, reuse, and the cycle also take as the key of a stored case,
+and returns one typed envelope, `Outcome`:
+the hits with the cases as the storage holds them and their detailed similarities, broken down on request (`explain`),
+and the changes of a retain or maintenance run, which `model_dump(mode="json")` serializes.
 The configuration that produced them, with the language models of the providers, is served once,
 by `GET /config` of the REST API and the `cbrkit://config` resource of the MCP server.
 
@@ -19,29 +29,75 @@ measures and adaptations name their embedders and language models,
 and the `providers` section of the sidecar maps these names to Pydantic AI model identifiers without secrets.
 `cbrkit.spec.providers` is the one place that turns them into `cbrkit.sim.embed.PydanticAI` and `cbrkit.sim.llm.PydanticAI`,
 which needs the `pydantic-ai` extra, with keys and endpoints from the environment variables of the providers.
-`System.load` binds the providers section of the sidecar, a `System` built directly only the functions it is given.
-A host overrides any name by passing its own function to `System`, `System.load`, or `cbrkit.spec.providers`,
+`System.from_path` binds the providers section of the sidecar, `System.from_config` only the functions it is given.
+A host overrides any name by passing its own function to `System.from_config`, `System.from_path`, or `cbrkit.spec.providers`,
 which needs no provider entry and no extra.
+
+Hosts that serve case bases they do not own, such as files that users upload, use `load` and `System.from_loaded`:
+`load` reads files held in memory, infers their configuration, and bounds the size and the number of cases with `cbrkit.limits.Limits`,
+which `System.from_loaded` takes as well to bound every request, on top of those of the configuration.
+The embedders and language models of the host are injected by name,
+and a `CaseBaseCache` of `Loaded` case bases keeps a loaded case base with the vectors of its texts for the next request.
+The host recognizes a case base by the `key` it passes, such as a path with the stats of its files,
+and passes a function that reads the files, which a cache hit spares.
+The `Loaded` record holds the configuration, the cases, the query schema, and the system that `System.from_loaded` built for the same embedders, models, and limits,
+with its description of the cases, as long as it is cached,
+so building a system from it for every request copies nothing, and `operations` reuses the models of its operations.
 
 Requests only carry cases, queries, keys and numbers:
 the case base, the specification and the providers are fixed when the system is built,
 and the case base is only written if the specification has a `retain` or `maintain` section.
+Keys are parsed once into the `key_type` of the storage, so the schemas of the operations tell clients the type of the keys.
 Keys of retained cases are generated by the storage, and every change is planned on the server from the sidecar.
+A host that reviews changes before they are made, such as by asking a person, plans them with `System.plan_retain`, `System.plan_maintain`, or `System.plan_forget`
+and passes the `Plan` to `System.apply`, which applies exactly the planned changes,
+or raises `cbrkit.errors.Conflict` if the case base changed since they were planned.
 
 The REST API has one `POST /<operation>` route per operation, `GET /config` and `GET /health`,
 with its documentation at `/docs`.
-It answers a refused request (`cbrkit.errors.Refused`, such as a disabled operation) with 400,
+It answers a refused request (`cbrkit.errors.Refused`, such as a query without any attribute) with 400,
+an operation that the specification does not enable, or that needs a storage that cannot be written, has no route, so it gives 404,
 a run that lost every race against other writers (`cbrkit.errors.Conflict`) with 409,
 and any other failure with 500 without details.
 The MCP server has one tool per operation, annotated as read-only unless it writes the case base,
 and as destructive if a run may replace or remove stored cases.
-`cbrkit serve` binds to the loopback address and checks the Host header by default,
-refuses a public address or write operations without a bearer token (`CBRKIT_TOKEN`), and limits the request body size.
+`cbrkit serve` binds to the loopback address and accepts only loopback addresses in the Host header by default,
+which `--allowed-host` extends, for example with the name of a reverse proxy.
+It refuses a public address or write operations without a bearer token (`CBRKIT_TOKEN`), which every route but `GET /health` and the documentation requires,
+and limits the request body size.
 `cbrkit.system.api.app` and `cbrkit.system.mcp.server` return the ASGI app and the FastMCP server
-to compose with an application of the host.
+to compose with an application of the host, the app refusing write operations without a token unless `insecure`,
+and only read-only operations take a REST request without a JSON body.
+`operations` gives them the `Operation` records, which a host mounts as the tools of an agent through `Operation.function`.
 For agents and retrieval-augmented generation over case bases, see exar.
 """
 
-from .core import Key, Outcome, System
+from ._describe import Attribute, Description
+from ._loaded import CaseBaseCache, Files, Loaded, load
+from ._operations import (
+    OPERATIONS,
+    Definition,
+    Method,
+    Operation,
+    operations,
+    plain,
+)
+from .core import Outcome, Plan, System
 
-__all__ = ["Key", "Outcome", "System"]
+__all__ = [
+    "OPERATIONS",
+    "Attribute",
+    "CaseBaseCache",
+    "Definition",
+    "Description",
+    "Files",
+    "Loaded",
+    "Method",
+    "Operation",
+    "Outcome",
+    "Plan",
+    "System",
+    "load",
+    "operations",
+    "plain",
+]

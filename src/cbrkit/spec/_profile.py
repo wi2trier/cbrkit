@@ -1,13 +1,13 @@
 import hashlib
+import json
 import math
 import re
 import statistics
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, timedelta
 from functools import partial
 from typing import Any, Literal, TypedDict
 
-import orjson
 from pydantic import Field
 from pydantic_core import to_jsonable_python
 
@@ -51,18 +51,18 @@ class Profile(Model):
     count: int = 0
     missing: int = 0
     distinct: int = 0
-    samples: list[Any] = Field(default_factory=list)
+    samples: Sequence[Any] = Field(default_factory=list)
     """The first distinct values in case base order."""
     low: float | None = None
     high: float | None = None
     mean_length: float | None = None
     pattern: Pattern | None = None
     """Shared by all strings, `token` means without whitespace."""
-    attributes: dict[str, Profile] = Field(default_factory=dict)
+    attributes: Mapping[str, Profile] = Field(default_factory=dict)
     element: Profile | None = None
     node_type: str | None = None
     node: Profile | None = None
-    node_types: dict[str, Profile] = Field(default_factory=dict)
+    node_types: Mapping[str, Profile] = Field(default_factory=dict)
     edge: Profile | None = None
 
 
@@ -82,7 +82,7 @@ def _kind(value: Any) -> ValueType:
     match value:
         case None:
             return "missing"
-        case float() if math.isnan(value):
+        case float() if not math.isfinite(value):
             return "missing"
         case bool():
             return "bool"
@@ -104,12 +104,18 @@ def _kind(value: Any) -> ValueType:
             return "mixed"
 
 
+_DEFAULT = partial(to_jsonable_python, fallback=str)
+
+
 def _key(value: Any) -> bytes:
-    return orjson.dumps(
+    """A canonical JSON text of a value."""
+    return json.dumps(
         value,
-        default=partial(to_jsonable_python, fallback=str),
-        option=orjson.OPT_SORT_KEYS,
-    )
+        default=_DEFAULT,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
 
 
 def _range(values: list[float]) -> tuple[float, float]:

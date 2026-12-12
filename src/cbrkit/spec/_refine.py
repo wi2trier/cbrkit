@@ -3,7 +3,7 @@
 The model only chooses deterministic leaf measures (`leaves`), those nesting no other measure and using no language model,
 and attribute weights,
 for decisions that exist and were not taken by a user.
-`refine` profiles the cases, prompts a `cbrkit.sim.llm.LanguageModel` for a response model that lists the editable paths,
+`refine` profiles the cases, prompts a language model for a response model that lists the editable paths,
 and builds and runs every proposal on sample values of the case base before it refines the configuration,
 so rejected proposals keep the previous decision.
 The patches apply to the measures themselves, so custom measures are refined like built-in ones.
@@ -13,22 +13,23 @@ which records every changed decision as taken by the user, so later refinements 
 
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import fields, is_dataclass, replace
-from functools import cache
+from copy import replace
+from dataclasses import fields, is_dataclass
+from functools import lru_cache
 from itertools import pairwise
 from typing import Annotated, Any
 
-import orjson
 from pydantic import Field, GetPydanticSchema, JsonValue
+from pydantic_core import to_json
 
-from ..helpers import batchify, to_thread
-from ..schema import Family, Model, resolve
-from ..sim import MEASURES
-from ..sim.aggregator import Aggregator
-from ..sim.attribute_value import AttributeValue
-from ..sim.llm import LanguageModel
-from ..typing import AnySimFunc, Casebase
-from ._config import Config, Embedders, Provenance, _build, _Measure
+from .._shared.family import resolve
+from ..aio import to_thread
+from ..helpers import batchify
+from ..schema import Family, Model, SerializedAs, get_name, kind_of
+from ..schema._models import nests
+from ..sim import MEASURES, Aggregator, AttributeValue, llm
+from ..typing import Casebase, GenerationFunc, PairFunc
+from ._config import Config, Embedders, MeasureModel, Provenance, build
 from ._profile import Profile, profile
 from .pointer import escape, get, parent, put
 
@@ -43,6 +44,16 @@ Only patch the listed paths, leave decisions out that are fine, and never invent
 Tables and taxonomies must contain every observed value, equal values always have similarity 1.
 Numeric parameters are distances in the units of the values, durations are ISO 8601 such as P30D.
 """
+
+
+def _nests_measure(annotation: Any) -> bool:
+    """Whether an annotation is the family of measures or a language model."""
+    return (
+        isinstance(annotation, Family)
+        and annotation.name == MEASURES.name
+        or isinstance(annotation, SerializedAs)
+        and annotation.cls is llm.LanguageModel
+    )
 
 
 def leaves() -> Family:
@@ -60,9 +71,13 @@ def leaves() -> Family:
     return _leaves(resolve(MEASURES))
 
 
-@cache
+@lru_cache(maxsize=16)
 def _leaves(measures: Family) -> Family:
-    return measures.leaves().excluding(LanguageModel)
+    return Family(
+        "leaf measure",
+        tuple(cls for cls in measures.members if not nests(cls, _nests_measure)),
+        register=False,
+    )
 
 
 class _Patch(Model):
@@ -76,7 +91,7 @@ class _Patch(Model):
     """
 
     path: str
-    measure: Annotated[AnySimFunc[Any, Any], leaves()] | None = None
+    measure: Annotated[PairFunc[Any, Any], leaves()] | None = None
     weight: Annotated[float, Field(ge=0)] | None = None
     reason: str
 
@@ -115,7 +130,9 @@ def _aggregator(tree: Any, pointer: str) -> tuple[str, Aggregator[str], str] | N
 
     measure = get(tree, container[0])
 
-    if not isinstance(measure, AttributeValue):
+    if not isinstance(measure, AttributeValue) or not isinstance(
+        measure.aggregator, Aggregator
+    ):
         return None
 
     return f"{container[0]}/aggregator", measure.aggregator, name
@@ -132,7 +149,7 @@ def _weight(tree: Any, pointer: str) -> float | None:
 
 
 def _json(measure: Any) -> Any:
-    return _Measure(measure).model_dump(mode="json")
+    return MeasureModel(measure).model_dump(mode="json")
 
 
 def _editable(config: Config) -> list[str]:
@@ -150,7 +167,7 @@ def _response_model(config: Config) -> type[_Refinement]:
     class ConfigPatch(_Patch):
         path: Annotated[str, Field(json_schema_extra={"enum": paths})]
         # the choices at call time, including measures added by `cbrkit.schema.using`
-        measure: Annotated[AnySimFunc[Any, Any], leaves()] | None = None
+        measure: Annotated[PairFunc[Any, Any], leaves()] | None = None
 
     class ConfigRefinement(_Refinement):
         # validated as the patches above, which keeps the type of the field
@@ -224,7 +241,7 @@ def _prompt(config: Config, stats: Profile, domain: str | None, samples: int) ->
                 "locked": pointer not in editable,
                 "measure": _json(measure)
                 if type(measure) in choices
-                else {"kind": getattr(measure, "kind", type(measure).__name__)},
+                else {"kind": kind_of(type(measure))},
                 **({"weight": weight} if weight is not None else {}),
                 "data": _summary(_profile(stats, decision.element), samples),
             }
@@ -237,14 +254,14 @@ def _prompt(config: Config, stats: Profile, domain: str | None, samples: int) ->
 
     sections.append(
         "Decisions (locked ones are fixed, composite ones only accept weights):\n"
-        + "\n".join(orjson.dumps(entry).decode() for entry in entries)
+        + "\n".join(to_json(entry).decode() for entry in entries)
     )
 
     return "\n".join(sections)
 
 
 def _check(
-    measure: AnySimFunc[Any, Any], values: Sequence[Any], embedders: Embedders
+    measure: PairFunc[Any, Any], values: Sequence[Any], embedders: Embedders
 ) -> str | None:
     """Builds a measure and runs it on sample pairs, returns the problem if any."""
     if not values:
@@ -253,7 +270,7 @@ def _check(
     pairs = [(value, value) for value in values] + list(pairwise(values))
 
     try:
-        sims = [float(sim) for sim in batchify(_build(measure, embedders))(pairs)]
+        sims = [float(sim) for sim in batchify(build(measure, embedders))(pairs)]
     except Exception as error:  # noqa: BLE001, any failure rejects the measure
         return f"measure fails on the data: {error!r}"
 
@@ -322,7 +339,7 @@ def _apply(
             weights = {**aggregator.weights, name: patch.weight}
             tree = put(tree, at, replace(aggregator, weights=weights))
 
-    refined = config.model_copy(update={"measure": tree, "provenance": decisions})
+    refined = config.with_measure(tree).model_copy(update={"provenance": decisions})
 
     return refined, rejections
 
@@ -330,7 +347,7 @@ def _apply(
 async def refine(
     config: Config,
     casebase: Casebase[Any, Any],
-    model: LanguageModel,
+    model: GenerationFunc,
     *,
     domain: str | None = None,
     embedders: Embedders | None = None,
@@ -349,9 +366,9 @@ async def refine(
     Args:
         config: The current configuration.
         casebase: The cases, profiled for the prompt and the sample values.
-        model: The language model bound to a function, such as `cbrkit.sim.llm.PydanticAI` or any `cbrkit.typing.GenerationFunc`
+        model: The language model, such as `cbrkit.sim.llm.PydanticAI` or any `cbrkit.typing.GenerationFunc`
             that returns the given response type, such as the output type of a Pydantic AI agent.
-            Its name is recorded in the decisions.
+            Its name, see `cbrkit.schema.get_name`, is recorded in the decisions.
         domain: Optional description of the domain and the purpose of the retrieval.
         embedders: Embedding functions to verify embedding measures.
         samples: Most sample values per element that the model sees.
@@ -369,7 +386,7 @@ async def refine(
     )
 
     return await to_thread(
-        _apply, config, refinement, stats, model.name, embedders or {}
+        _apply, config, refinement, stats, get_name(model), embedders or {}
     )
 
 
@@ -386,10 +403,14 @@ def _own(tree: Any, pointer: str, pointers: Collection[str]) -> Any:
             }
 
         if is_dataclass(node):
-            return type(node), {
-                f.name: strip(getattr(node, f.name), f"{at}/{escape(f.name)}")
-                for f in fields(node)
-                if not (isinstance(node, Aggregator) and f.name == "weights")
+            # the weights of attributes are decisions of the attributes
+            unweighted = (
+                replace(node, weights={}) if isinstance(node, Aggregator) else node
+            )
+
+            return type(unweighted), {
+                f.name: strip(getattr(unweighted, f.name), f"{at}/{escape(f.name)}")
+                for f in fields(unweighted)
             }
 
         return node

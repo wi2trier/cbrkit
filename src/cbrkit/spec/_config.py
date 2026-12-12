@@ -5,18 +5,29 @@ serialized by their fields and the `kind` of their family,
 so this module only adds what the sidecar needs beyond them.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-import orjson
-from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationError,
+    model_validator,
+)
 
-from ..io import Source, atomic_write, companion
+from .._phase import Ranking
+from .._shared.files import atomic_write
+from .._shared.models import refuse_python_only
+from ..io import Source, companion
+from ..limits import Limits
 from ..maintain import Maintainer
 from ..retain import Retainer
-from ..retrieve import Retriever
+from ..retrieve import RETRIEVERS, Retriever
 from ..reuse import Reuser
 from ..revise import Reviser
 from ..schema import Model
@@ -24,24 +35,24 @@ from ..sim import Measure
 from ..sim.embed import Embedder, EmbeddingCache, SQLiteStore
 from ..sim.llm import LanguageModel
 from ..typing import (
-    AnyCbrFunc,
+    CbrFunc,
     EmbeddingFunc,
     FilePath,
     Float,
     GenerationFunc,
     NumpyArray,
-    Storage,
 )
 
 __all__ = [
     "Config",
     "Embedders",
     "Limits",
+    "MeasureModel",
     "Models",
-    "Phase",
     "Provenance",
     "Providers",
     "bind",
+    "build",
     "dumps",
     "providers",
     "read",
@@ -68,22 +79,6 @@ class Provenance(Model):
     absent: bool = False
 
 
-class Limits(Model):
-    """Bounds of what a request to a `cbrkit.system.System` may cost and change.
-
-    Args:
-        max_limit: Largest number of cases or solutions a request may ask for.
-        max_node_pairs: Largest number of pairs of query and case nodes that a retrieval of a graph compares,
-            summed over the stored cases, unbounded if None.
-        dry_run: Plan the changes of retain and maintenance runs without changing the case base,
-            which no request can override.
-    """
-
-    max_limit: Annotated[int, Field(ge=1)] = 100
-    max_node_pairs: Annotated[int, Field(ge=1)] | None = None
-    dry_run: bool = False
-
-
 type ModelName = Annotated[str, Field(pattern=r"^[\w.-]+(/[\w.-]+)?:.+$")]
 """A Pydantic AI model identifier of a provider and a model, such as `openai:text-embedding-3-small`."""
 
@@ -102,26 +97,18 @@ class Providers(Model):
             and those of queries only in memory, see `cbrkit.sim.embed.EmbeddingCache`.
     """
 
-    embedders: dict[str, ModelName] = Field(default_factory=dict)
-    models: dict[str, ModelName] = Field(default_factory=dict)
+    embedders: Mapping[str, ModelName] = Field(default_factory=dict)
+    models: Mapping[str, ModelName] = Field(default_factory=dict)
     cache: bool = False
-
-
-type Phase = (
-    Retriever[Any, Any]
-    | Reuser[Any, Any]
-    | Reviser[Any, Any]
-    | Retainer[Any, Any]
-    | Maintainer[Any, Any]
-)
-"""A phase of the cycle or the maintenance, the sections of a configuration, see `Config.phase`."""
 
 
 class Config(Model):
     """Root of a sidecar file with every decision needed for the CBR cycle of a case base.
 
-    The phases are the classes of the cycle, and a phase without a measure uses `measure`, see `Config.phase`,
-    except revise, whose quality of solutions is no similarity of problems and needs its own.
+    The phases are the classes of the cycle, each with a measure of its own,
+    which `cbrkit.spec.infer` sets to `measure` and `with_measure` replaces together with it,
+    while revise compares solutions by a quality that is no similarity of problems.
+    A `cbrkit.system.System` runs the phases.
     Its JSON Schema is `Config.model_json_schema()`,
     and `cbrkit.schema.extend(Config, ...)` gives the model of sidecars with custom kinds.
 
@@ -134,7 +121,8 @@ class Config(Model):
         measure: The similarity measure of the cases, any measure of `cbrkit.sim` by its kind.
         provenance: Provenance of the measures in `measure` by their JSON pointer,
             `""` for the whole measure and for example `/attributes/price` for an attribute.
-        retrieve: How cases are retrieved, see `cbrkit.retrieve.Retriever`.
+        retrieve: How cases are retrieved, any of `cbrkit.retrieve.RETRIEVERS` by its kind,
+            a `cbrkit.retrieve.Retriever` of `measure` for up to ten cases by default.
         reuse: How retrieved cases are adapted, see `cbrkit.reuse.Reuser`, no reuse if None.
         revise: How solutions are repaired and assessed, see `cbrkit.revise.Reviser`,
             every solution is accepted if None.
@@ -153,27 +141,17 @@ class Config(Model):
     source: Source
     fingerprint: str
     measure: Measure[Any, Any]
-    provenance: dict[str, Provenance] = Field(default_factory=dict)
+    provenance: Mapping[str, Provenance] = Field(default_factory=dict)
+    retrieve: Annotated[CbrFunc[Any, Any, Any], RETRIEVERS] = Field(
+        default_factory=lambda data: Retriever(measure=data["measure"], limit=10)
+    )
     # unparametrized, so that JSON Schemas name the sections by their classes
-    retrieve: Retriever = Retriever(limit=10)  # pyright: ignore[reportMissingTypeArgument]
-    reuse: Reuser | None = None  # pyright: ignore[reportMissingTypeArgument]
-    revise: Reviser | None = None  # pyright: ignore[reportMissingTypeArgument]
-    retain: Retainer | None = None  # pyright: ignore[reportMissingTypeArgument]
-    maintain: Maintainer | None = None  # pyright: ignore[reportMissingTypeArgument]
+    reuse: Reuser | None = None
+    revise: Reviser | None = None
+    retain: Retainer | None = None
+    maintain: Maintainer | None = None
     limits: Limits = Limits()
     providers: Providers = Providers()
-
-    @property
-    def cycle_retains(self) -> bool:
-        """Whether the cycle retains, which needs a reuse section, since only reuse turns retrieved cases into solutions of the query."""
-        return self.reuse is not None and self.retain is not None
-
-    @property
-    def writes(self) -> bool:
-        """Whether requests may change the case base, through a retain or maintain section without an enforced dry run."""
-        return (
-            self.retain is not None or self.maintain is not None
-        ) and not self.limits.dry_run
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -182,87 +160,58 @@ class Config(Model):
         ) and not self.source.writable:
             raise ValueError(f"Cases cannot be written to {self.source.format} files")
 
-        if (self.retrieve.limit or 0) > self.limits.max_limit:
+        if (
+            isinstance(self.retrieve, Ranking)
+            and (self.retrieve.limit or 0) > self.limits.max_limit
+        ):
             raise ValueError("The limit exceeds the maximal limit")
-
-        if self.revise is not None and self.revise.measure is None:
-            raise ValueError(
-                "The revise section needs a measure of the quality of solutions,"
-                " since the measure of the configuration compares problems"
-            )
 
         return self
 
-    def steps(
-        self, storage: Storage[Any, Any] | None = None
-    ) -> tuple[AnyCbrFunc[Any, Any, Any], ...]:
-        """The phases of the cycle that the configuration has, in the order in which they run, with their measures filled in.
-
-        Retrieve is always configured, reuse and revise only with their sections,
-        and retain with its section and a reuse section (`cycle_retains`) only with the storage that it writes,
-        storing the solutions that reuse proposes and revise accepts, except those it passed on unchanged.
-        Bind the providers of the host with `bind` first.
+    def with_measure(self, measure: Measure[Any, Any]) -> Self:
+        """The configuration with another measure, which the sections that used the old one take over.
 
         Args:
-            storage: The storage of the cases, which a retain section writes.
+            measure: The new measure of the cases.
 
         Examples:
-            >>> from cbrkit.cycle import run_query
+            >>> from cbrkit.sim.generic import Equality
             >>> from cbrkit.spec import infer
-            >>> cases = {"a": {"price": 10.0}, "b": {"price": 20.0}}
-            >>> config = infer(cases, Source(format="json"))
-            >>> run_query(cases, {"price": 12.0}, *config.steps()).ranking
-            ('a',)
-        """
-        steps: tuple[AnyCbrFunc[Any, Any, Any], ...] = tuple(
-            self.phase(p)
-            for p in (self.retrieve, self.reuse, self.revise)
-            if p is not None
-        )
-        retainer = (
-            self.retainer(storage)
-            if storage is not None and self.cycle_retains
-            else None
-        )
-
-        return steps if retainer is None else (*steps, retainer)
-
-    def retainer[K, V](self, storage: Storage[K, V]) -> Retainer[K, V] | None:
-        """The retain phase of the configuration that writes a storage, with its measure filled in, None without a retain section.
-
-        Args:
-            storage: The storage of the cases that it writes.
-        """
-        if self.retain is None:
-            return None
-
-        return replace(self.phase(self.retain), storage=storage)
-
-    def phase[P: Phase](self, section: P) -> P:
-        """A phase of the configuration with its measure filled in where the phase has none.
-
-        Args:
-            section: One of its phases, such as `config.retain`.
-
-        Examples:
-            >>> from cbrkit.spec import infer
-            >>> config = infer({0: {"price": 10.0}}, Source(format="json"))
-            >>> config.phase(config.retrieve).measure == config.measure
+            >>> config = infer({0: {"price": 10.0}}, Source(format="json")).with_measure(Equality())
+            >>> config.retrieve.measure == config.measure
             True
         """
-        if section.measure is not None:
-            return section
+        return self.model_copy(
+            update={
+                "measure": measure,
+                "retrieve": _remeasured(self.retrieve, self.measure, measure),
+                "reuse": _remeasured(self.reuse, self.measure, measure),
+                "retain": _remeasured(self.retain, self.measure, measure),
+                "maintain": _remeasured(self.maintain, self.measure, measure),
+            }
+        )
 
-        return replace(section, measure=self.measure)
+
+def _remeasured[T](section: T, old: Measure[Any, Any], new: Measure[Any, Any]) -> T:
+    """The section of a phase with the new measure if it has the old one."""
+    if (
+        isinstance(section, Retriever | Reuser | Retainer | Maintainer)
+        and section.measure == old
+    ):
+        return replace(section, measure=new)
+
+    return section
 
 
 def dumps(config: Config) -> str:
     """Serializes a configuration deterministically with sorted keys."""
     return (
-        orjson.dumps(
+        json.dumps(
             config.model_dump(mode="json"),
-            option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
-        ).decode()
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
         + "\n"
     )
 
@@ -273,8 +222,19 @@ def read(path: FilePath, model: type[Config] = Config) -> Config:
     Args:
         path: Path of the sidecar.
         model: The configuration model, such as one extended by custom kinds with `cbrkit.schema.extend`.
+
+    Raises:
+        pydantic.ValidationError: If the sidecar is invalid, such as one of another version of cbrkit,
+            with a note on writing it again.
     """
-    return model.model_validate_json(Path(path).read_bytes())
+    try:
+        return model.model_validate_json(Path(path).read_bytes())
+    except ValidationError as error:
+        error.add_note(
+            f"{path} is no valid specification, such as one of another version of cbrkit, "
+            "delete it and infer it again, such as with `cbrkit infer <casebase>`"
+        )
+        raise
 
 
 def write(path: FilePath, config: Config) -> None:
@@ -289,7 +249,7 @@ type Models = Mapping[str, GenerationFunc]
 """Language models of the host by the names that `cbrkit.sim.llm.LanguageModel` refers to."""
 
 
-class _Measure(RootModel[Measure[Any, Any]]):
+class MeasureModel(RootModel[Measure[Any, Any]]):
     """Any similarity measure, serialized by its kind if it is one of `cbrkit.sim.MEASURES`."""
 
 
@@ -298,7 +258,9 @@ def _bind[M: BaseModel](model: M, embedders: Embedders, models: Models) -> M:
 
     Raises:
         cbrkit.errors.Unbound: If an embedder or language model is bound to no function.
+        ValueError: If a field that only Python code sets, such as a `partition`, holds a custom value that validating again would drop.
     """
+    refuse_python_only(model)
     context = {Embedder: embedders, LanguageModel: models}
 
     return type(model).model_validate(model.model_dump(), context=context)
@@ -388,6 +350,6 @@ def bind(
     return _bind(config, embedders or {}, models or {})
 
 
-def _build(measure: Measure[Any, Any], embedders: Embedders) -> Measure[Any, Float]:
+def build(measure: Measure[Any, Any], embedders: Embedders) -> Measure[Any, Float]:
     """A measure with the embedders of the host bound, see `bind`."""
-    return _bind(_Measure(measure), embedders, {}).root
+    return _bind(MeasureModel(measure), embedders, {}).root
