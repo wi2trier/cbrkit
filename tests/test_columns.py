@@ -154,6 +154,10 @@ def test_numeric_columns_validate_like_scalars() -> None:
 
     assert sim.columns([big], [big + 1]).tolist() == [sim(big, big + 1)] == [0.9]
 
+    assert sim.columns([big, 0.5], [big + 1, 0.5]).tolist() == [0.9, 1.0]
+    assert sim.columns([0, big + 1], [0.5, big]).tolist() == [0.95, 0.9]
+    assert sim.columns([2**53 - 1, 0.5], [2**53 + 1, 0]).tolist() == [0.8, 0.95]
+
     for bad in (*from_json('[["1"], [null]]'), np.array([1.5j]).tolist()):
         with pytest.raises(TypeError):
             sim.columns(bad, [1])

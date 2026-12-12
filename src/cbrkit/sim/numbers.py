@@ -41,7 +41,15 @@ def _array(values: Sequence[Number]) -> Numbers:
 def _arrays(
     cases: Sequence[Number], queries: Sequence[Number]
 ) -> tuple[Numbers, Numbers]:
-    return _array(cases), _array(queries)
+    x, y = _array(cases), _array(queries)
+
+    # A float in either column can round an integer pair before subtraction.
+    if "f" in (x.dtype.kind, y.dtype.kind) and any(
+        np.any(column >= 2**53) or np.any(column <= -(2**53)) for column in (x, y)
+    ):
+        return np.asarray(cases, dtype=object), np.asarray(queries, dtype=object)
+
+    return x, y
 
 
 def _distance(x: Numbers, y: Numbers) -> NumpyArray:
