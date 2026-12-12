@@ -6,14 +6,14 @@ from typing import Any, override
 
 from pydantic import TypeAdapter
 
-from ..typing import Casebase, Storage
+from ..typing import Casebase, Patch, Storage
 
 __all__ = ["TypedStorage"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TypedStorage[K, V](Storage[K, V]):
-    """A storage of JSON cases as a storage of typed cases, such as a `FileStorage` of pydantic models.
+    """A storage of JSON cases as a storage of typed cases, such as pydantic models.
 
     Args:
         storage: The storage of the JSON cases.
@@ -23,8 +23,8 @@ class TypedStorage[K, V](Storage[K, V]):
         >>> import asyncio
         >>> from datetime import date
         >>> from cbrkit.indexable import InMemory
-        >>> storage = TypedStorage(storage=InMemory(), adapter=TypeAdapter(date))
-        >>> asyncio.run(storage.patch_index(add=[date(2024, 1, 2)]))
+        >>> storage = TypedStorage(storage=InMemory(key_type=int), adapter=TypeAdapter(date))
+        >>> asyncio.run(storage.patch_index(Patch(add=[date(2024, 1, 2)], expected=None)))
         [0]
         >>> dict(asyncio.run(storage.storage.get_index())), dict(asyncio.run(storage.get_index()))
         ({0: '2024-01-02'}, {0: datetime.date(2024, 1, 2)})
@@ -47,31 +47,35 @@ class TypedStorage[K, V](Storage[K, V]):
             for key, case in (await self.storage.get_index()).items()
         }
 
+    @property
     @override
-    async def has_index(self) -> bool:
-        """Whether the cases have been created."""
-        return await self.storage.has_index()
+    def key_type(self) -> type[K]:
+        """The type of the keys of the storage."""
+        return self.storage.key_type
 
     @override
-    async def put_index(self, data: Casebase[K, V], /) -> None:
-        """Replaces all cases."""
-        await self.storage.put_index(self._dump(data))
+    async def get_keys(self) -> Collection[K]:
+        """The keys of the current cases."""
+        return await self.storage.get_keys()
 
     @override
-    async def patch_index(
-        self,
-        upsert: Casebase[K, V] | None = None,
-        delete: Collection[K] | None = None,
-        add: Sequence[V] = (),
-        *,
-        insert: Casebase[K, V] | None = None,
-        expected: Casebase[K, V] | None = None,
-    ) -> Sequence[K]:
+    async def get_cases(self, keys: Collection[K], /) -> dict[K, V]:
+        """The current cases of the keys, leaving out the keys that hold no case."""
+        return {
+            key: self.adapter.validate_python(case)
+            for key, case in (await self.storage.get_cases(keys)).items()
+        }
+
+    @override
+    async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
         """Inserts, replaces, deletes, and adds cases as one mutation, see `cbrkit.typing.Storage`."""
         return await self.storage.patch_index(
-            None if upsert is None else self._dump(upsert),
-            delete,
-            [self.adapter.dump_python(case, mode="json") for case in add],
-            insert=None if insert is None else self._dump(insert),
-            expected=None if expected is None else self._dump(expected),
+            Patch(
+                upsert=self._dump(patch.upsert),
+                delete=patch.delete,
+                add=[self.adapter.dump_python(case, mode="json") for case in patch.add],
+                insert=self._dump(patch.insert),
+                expected=None if patch.expected is None else self._dump(patch.expected),
+                partial=patch.partial,
+            )
         )

@@ -1,88 +1,102 @@
-"""Case base files as storages and the files that their changes write."""
+"""Render case base changes as files and write them to a single file."""
 
-import asyncio
-import contextlib
-import threading
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import Any, override
 from uuid import uuid7
+from weakref import WeakValueDictionary
 
-from filelock import FileLock
+import anyio.to_thread
 
-from .._util import next_keys, patched, plan_patch
+from .._patch import SnapshotIndex, Writes, plan_patch
+from .._shared.files import atomic_write
+from .._shared.keys import new_keys
+from .._util import sorted_keys
+from ..errors import Conflict, Refused
 from ..helpers import frozendict
-from ..model import Changes
-from ..typing import Casebase, FilePath, Storage
-from ._casebase import Source, _files, _members, _write, companion, load
-from ._formats import PATCHABLE, patch_records
+from ..limits import Limits
+from ..typing import Casebase, FilePath, Patch, Storage
+from ._casebase import Source, file_contents, load
+from ._tabular import patch_records
 
 __all__ = ["FileStorage", "render"]
 
 
-@dataclass(frozen=True, slots=True)
-class _Stamp:
-    """A file with its modification time and size, which change with its content."""
-
-    path: Path
-    mtime: int
-    size: int
-
-
-def _folder_keys(source: Source, taken: Collection[Any], count: int) -> list[str]:
-    """New `<uuid>.<format>` files of a folder."""
-    return [f"{uuid7()}.{source.format}" for _ in range(count)]
-
-
-def _patch(
-    source: Source,
-    stored: Casebase[Any, Any],
-    upsert: Casebase[Any, Any] | None,
-    delete: Collection[Any] | None,
-    add: Sequence[Any],
-    insert: Casebase[Any, Any] | None,
-    expected: Casebase[Any, Any] | None,
-) -> tuple[dict[Any, Any], set[Any], list[Any]]:
+def _plan(
+    source: Source, stored: Casebase[Any, Any], patch: Patch[Any, Any]
+) -> Writes[Any, Any]:
     """The cases that a mutation writes, the keys that it deletes, and the keys of the added cases, see `plan_patch`.
 
     New cases get the next positions or integers of a record file, new UUIDv7 strings for string keys,
     and new `<uuid>.<format>` files in a folder.
     """
-    new_keys = partial(_folder_keys, source) if source.folder else next_keys
+    if not source.folder:
+        return plan_patch(stored, patch, partial(new_keys, source.keys))
 
-    return plan_patch(stored, upsert, delete, add, insert, expected, new_keys)
+    return plan_patch(
+        stored,
+        patch,
+        lambda _, count: [f"{uuid7()}.{source.format}" for _ in range(count)],
+    )
+
+
+def _after(
+    source: Source, stored: Casebase[Any, Any], writes: Writes[Any, Any]
+) -> frozendict[Any, Any]:
+    """The cases once the writes are applied, renumbered if keyed by position, as reading the file renumbers them after a removal.
+
+    Raises:
+        cbrkit.errors.Refused: If a removal comes with a case under a new key, whose position it would shift.
+    """
+    cases = writes.apply(stored)
+
+    if (
+        source.folder
+        or source.key_column is not None
+        or source.keys is not int
+        or not writes.deleted
+    ):
+        return cases
+
+    if not writes.written.keys() <= stored.keys():
+        raise Refused(
+            "Cases keyed by position cannot be removed and added in one mutation"
+        )
+
+    return frozendict.adopt(dict(enumerate(cases[key] for key in sorted_keys(cases))))
 
 
 def _contents(
     path: Path,
     source: Source,
     stored: Casebase[Any, Any],
-    written: Casebase[Any, Any],
-    deleted: Collection[Any],
+    writes: Writes[Any, Any],
     original: bytes | None,
 ) -> dict[Path, bytes | None]:
     """The files that writing and deleting cases produces, a single record file with an `original` keeping its untouched records verbatim.
 
     The records are written whole if the format cannot keep them, see `patch_records`,
-    and for removed cases keyed by position, whose removal `_files` refuses since the positions after them would shift.
+    and for removed cases keyed by position, which renumber the cases after them.
     """
     if source.folder:
-        return _files(path, source, written, deleted)
+        return file_contents(path, source, writes.written, writes.deleted)
 
-    cases = patched(stored, written, deleted)
+    cases = _after(source, stored, writes)
 
     if (
         original is not None
-        and not (source.key_column is None and stored.keys() & deleted)
+        and source.patchable
+        and not (source.key_column is None and stored.keys() & writes.deleted)
         and (
             data := patch_records(
                 source.format,
                 original,
                 list(stored),
                 cases,
-                written.keys(),
+                writes.written.keys(),
                 source.key_column,
             )
         )
@@ -90,198 +104,196 @@ def _contents(
     ):
         return {path: data}
 
-    return _files(path, source, cases)
+    return file_contents(path, source, cases)
 
 
 def render(
     path: FilePath,
     source: Source,
     stored: Casebase[Any, Any],
-    changes: Changes[Any, Any],
+    patch: Patch[Any, Any],
     original: bytes | None = None,
 ) -> dict[Path, bytes | None]:
-    """The contents of the files that applying changes to a case base would write, None for a deleted file.
+    """The contents of the files that applying a patch to a case base would write, None for a deleted file.
 
-    Nothing is written, so a host can review the files before it saves them,
-    and the result matches what `FileStorage` writes for the same changes, keys of added cases aside.
+    Nothing is written, so a host can review the files before it saves them.
 
     Args:
         path: Path of the case base file or folder.
         source: How the case base is stored.
         stored: The stored cases.
-        changes: The changes, such as of a retain or maintenance run.
+        patch: The patch, such as `cbrkit.model.Changes.patch` of a retain or maintenance run.
         original: The current content of a single file case base, read as `stored`,
             whose untouched records a CSV or JSON Lines file keeps verbatim, see `patch_records`.
 
     Raises:
-        ValueError: If the changes change a case twice.
-        cbrkit.errors.Conflict: If the stored cases differ from those the changes were planned on
-            or hold the key of an addition.
-        cbrkit.errors.Refused: For read-only formats and invalid folder member keys.
+        cbrkit.errors.Conflict: If the stored cases differ from those the patch was planned on
+            or hold the key of an insertion.
+        cbrkit.errors.Refused: If the patch changes a case twice, for read-only formats and invalid folder member keys.
 
     Examples:
-        >>> from cbrkit.model import Add, Changes
-        >>> changes = Changes[int, dict](items=[Add(value={"a": 2}, rule="solution", reason="new")])
-        >>> render("cases.jsonl", Source(format="jsonl"), {0: {"a": 1}}, changes)
+        >>> patch = Patch[int, dict](add=[{"a": 2}], expected=None)
+        >>> render("cases.jsonl", Source(format="jsonl"), {0: {"a": 1}}, patch)
         {PosixPath('cases.jsonl'): b'{"a":1}\\n{"a":2}\\n'}
     """
-    upsert, delete, add, insert = changes.patch()
-    written, deleted, _ = _patch(
-        source, stored, upsert, delete, add, insert, changes.expected
-    )
+    plan = _plan(source, stored, patch)
 
-    return _contents(Path(path), source, stored, written, deleted, original)
+    return _contents(Path(path), source, stored, plan, original)
 
 
-@dataclass(slots=True)
-class _State:
-    """The last loaded cases of a `FileStorage` with the stamp of their files and the lock of its threads."""
-
-    cases: frozendict[Any, Any] = field(default_factory=frozendict)
-    stamp: tuple[_Stamp, ...] | None = None
-    lock: threading.Lock = field(default_factory=threading.Lock)
+_LOCKS = WeakValueDictionary[Path, Lock]()
+_LOCKS_GUARD = Lock()
 
 
-@dataclass(slots=True, frozen=True)
-class FileStorage(Storage[Any, Any]):
-    """The case base file or folder of a specification as a storage.
+def _lock_of(path: Path) -> Lock:
+    """The lock that every storage on the same file of this process shares."""
+    resolved = path.resolve()
 
-    Reading reloads the cases whenever the file or any file of the folder changed,
-    for instance by another process, and returns an immutable snapshot.
-    Its methods are asynchronous and run the file I/O in a worker thread.
-    Writing holds the lock companion of the case base (`<name>.cbrkit.lock`), reloads the current cases,
-    applies the mutation and replaces the file atomically, so concurrent writers lose no updates.
-    New cases get their keys under the same lock: the next positions or integers of a record file,
-    new UUIDv7 strings for string keys, and new `<uuid>.<format>` files in a folder.
-    `render` gives the files of a mutation without writing them.
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(resolved)
+
+        if lock is None:
+            lock = _LOCKS[resolved] = Lock()
+
+        return lock
+
+
+type _Stamp = tuple[int, int] | None
+"""The modification time and size of a file, None if it is missing."""
+
+
+def _stamp(path: Path) -> _Stamp:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+
+    return status.st_mtime_ns, status.st_size
+
+
+@dataclass(slots=True, eq=False)
+class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
+    """The single case base file of a specification as a storage, in a writable format that is no folder.
+
+    It reloads the cases whenever the stamp of the file, its modification time and size, changed,
+    and writes by replacing the file atomically, keeping the records that a mutation leaves alone verbatim where the format can.
+    The lock is shared by every storage on the same file in this process and serializes their writers,
+    while a write of another process is detected by the stamp at best,
+    so a write refuses with `cbrkit.errors.Conflict` if the file changed since the cases it plans on were loaded.
+    A write refuses with `cbrkit.errors.Refused` if the file would exceed `limits.max_cases` or `limits.max_bytes`.
+    A missing file holds no cases and is created by the first write.
+    Its methods run the file I/O in a worker thread of the default pool of anyio.
 
     Args:
-        path: Path of the case base file or folder.
-        source: How the case base is stored, see `detect`.
+        path: Path of the case base file.
+        source: How the case base is stored, see `detect`, which also decides the type of its keys, see `Source.keys`.
+        limits: The limits that reading and writing the file obey.
+
+    Raises:
+        cbrkit.errors.Refused: If the source is a folder or not writable.
 
     Examples:
         >>> import asyncio
         >>> import tempfile
         >>> path = Path(tempfile.mkdtemp()) / "cases.jsonl"
         >>> storage = FileStorage(path=path, source=Source(format="jsonl"))
-        >>> asyncio.run(storage.patch_index(upsert={0: {"price": 10}, 1: {"price": 20}}))
+        >>> asyncio.run(storage.patch_index(Patch(upsert={0: {"price": 10}}, expected=None)))
         []
-        >>> path.read_text().splitlines()[1]
-        '{"price":20}'
-        >>> asyncio.run(storage.patch_index(add=[{"price": 30}]))
-        [2]
-        >>> dict(asyncio.run(FileStorage(path=path, source=Source(format="jsonl")).get_index()))[2]
-        {'price': 30}
+        >>> asyncio.run(storage.patch_index(Patch(add=[{"price": 30}], expected=None)))
+        [1]
+        >>> path.read_text().splitlines()
+        ['{"price":10}', '{"price":30}']
     """
 
     path: Path
     source: Source
-    _state: _State = field(
-        default_factory=_State, init=False, repr=False, compare=False
+    limits: Limits = Limits()
+    _snapshot: tuple[_Stamp, frozendict[Any, Any]] | None = field(
+        default=None, init=False, repr=False
     )
+    _lock: Lock = field(init=False, repr=False)
 
-    def _current(self) -> tuple[_Stamp, ...] | None:
-        """The paths, modification times, and sizes of the files of the case base, None if it is missing."""
-        if not self.path.exists():
-            return None
+    def __post_init__(self) -> None:
+        if self.source.folder or not self.source.writable:
+            raise Refused("A file storage needs a writable format and no folder")
 
-        paths = _members(self.path, self.source) if self.source.folder else [self.path]
-        stamps: list[_Stamp] = []
+        self._lock = _lock_of(self.path)
 
-        for path in paths:
-            with contextlib.suppress(FileNotFoundError):
-                stat = path.stat()
-                stamps.append(
-                    _Stamp(path=path, mtime=stat.st_mtime_ns, size=stat.st_size)
-                )
+    @property
+    @override
+    def key_type(self) -> type[int | str]:
+        """The type of the keys of the case base."""
+        return self.source.keys
 
-        return tuple(stamps)
+    def _current(self) -> tuple[_Stamp, frozendict[Any, Any]]:
+        """The stamp and the cases of the file, loaded again if it changed, which needs the lock."""
+        stamp = _stamp(self.path)
 
-    def _reload(self) -> None:
-        stamp = self._current()
-
-        if stamp != self._state.stamp:
-            self._state.cases = (
-                frozendict(load(self.path, self.source))
-                if stamp is not None
-                else frozendict()
+        if self._snapshot is None or self._snapshot[0] != stamp:
+            self._snapshot = (
+                stamp,
+                frozendict()
+                if stamp is None
+                else frozendict(load(self.path, self.source, self.limits)),
             )
-            self._state.stamp = stamp
 
-    def _cases(self) -> Casebase[Any, Any]:
-        if self._current() != self._state.stamp:
-            with self._state.lock:
-                self._reload()
+        return self._snapshot
 
-        return self._state.cases
+    def _read(self) -> Casebase[Any, Any]:
+        with self._lock:
+            return self._current()[1]
 
     @override
     async def get_index(self) -> Casebase[Any, Any]:
         """The current cases."""
-        return await asyncio.to_thread(self._cases)
+        return await anyio.to_thread.run_sync(self._read)
 
     @override
-    async def has_index(self) -> bool:
-        """Whether there are cases."""
-        return bool(await self.get_index())
+    async def get_keys(self) -> Collection[Any]:
+        """The keys of the current cases."""
+        return (await anyio.to_thread.run_sync(self._read)).keys()
 
-    def _apply(
-        self, written: Casebase[Any, Any], deleted: Collection[Any], keep: bool
-    ) -> None:
-        """Writes and deletes cases, a single record file keeping the records of the other cases verbatim if `keep` is set."""
-        original = None
+    def _patch(self, patch: Patch[Any, Any]) -> Sequence[Any]:
+        with self._lock:
+            stamp, stored = self._current()
+            writes = _plan(self.source, stored, patch)
+            original = None if stamp is None else self.path.read_bytes()
+            files = _contents(self.path, self.source, stored, writes, original)
 
-        if keep and not self.source.folder and self.source.format in PATCHABLE:
-            with contextlib.suppress(FileNotFoundError):
-                original = self.path.read_bytes()
+            if _stamp(self.path) != stamp:
+                raise Conflict("The file changed since its cases were loaded")
 
-        stored = self._state.cases
-        _write(_contents(self.path, self.source, stored, written, deleted, original))
-        self._state.cases = frozendict(patched(stored, written, deleted))
-        self._state.stamp = self._current()
+            written = files.get(self.path)
+
+            if (
+                self.limits.max_cases is not None
+                and len(writes.apply(stored)) > self.limits.max_cases
+            ):
+                raise Refused(
+                    f"The patch would exceed the limit of {self.limits.max_cases} cases"
+                )
+
+            if (
+                self.limits.max_bytes is not None
+                and written is not None
+                and len(written) > self.limits.max_bytes
+            ):
+                raise Refused(
+                    f"The patch would exceed the limit of {self.limits.max_bytes} bytes"
+                )
+
+            for path, data in files.items():
+                if data is not None:
+                    atomic_write(path, data)
+
+            self._snapshot = None
+
+        return writes.keys
 
     @override
-    async def put_index(self, data: Casebase[Any, Any], /) -> None:
-        """Replace all cases."""
-        await asyncio.to_thread(self._put, data)
-
-    def _put(self, data: Casebase[Any, Any]) -> None:
-        with self._state.lock, FileLock(companion(self.path, "lock")):
-            self._reload()
-            # deleting every stored case writes the cases in the order of the data
-            self._apply(data, self._state.cases.keys(), keep=False)
-
-    @override
-    async def patch_index(
-        self,
-        upsert: Casebase[Any, Any] | None = None,
-        delete: Collection[Any] | None = None,
-        add: Sequence[Any] = (),
-        *,
-        insert: Casebase[Any, Any] | None = None,
-        expected: Casebase[Any, Any] | None = None,
-    ) -> list[Any]:
-        """Insert, replace, delete, and add cases as one mutation."""
-        return await asyncio.to_thread(
-            self._patch, upsert, delete, add, insert, expected
-        )
-
-    def _patch(
-        self,
-        upsert: Casebase[Any, Any] | None,
-        delete: Collection[Any] | None,
-        add: Sequence[Any],
-        insert: Casebase[Any, Any] | None,
-        expected: Casebase[Any, Any] | None,
-    ) -> list[Any]:
-        if not upsert and not delete and not add and not insert:
+    async def patch_index(self, patch: Patch[Any, Any], /) -> Sequence[Any]:
+        """Insert, replace, delete, and add cases as one mutation, the keys of the added cases as the next positions or integers, or new UUIDv7 strings."""
+        if patch.empty:
             return []
 
-        with self._state.lock, FileLock(companion(self.path, "lock")):
-            self._reload()
-            written, deleted, new = _patch(
-                self.source, self._state.cases, upsert, delete, add, insert, expected
-            )
-            self._apply(written, deleted, keep=True)
-
-        return new
+        return await anyio.to_thread.run_sync(self._patch, patch)

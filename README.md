@@ -37,7 +37,7 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 
 ## Modules
 
-- `cbrkit.io`: Reads and writes case bases as csv, json, jsonl, parquet and yaml files, reads toml, xlsx and xml files, folders of JSON, BPMN (with the `bpmn` extra) or text files, a single text file, data frames, and SQL queries, and serves files as storages, refusing malformed or oversized ones with `cbrkit.errors.Refused`.
+- `cbrkit.io`: Imports and exports case bases as csv, json, jsonl, parquet and yaml files, reads toml, xlsx and xml files, folders of JSON, BPMN (with the `bpmn` extra) or text files, a single text file, data frames, and SQL queries, refusing malformed or oversized ones with `cbrkit.errors.Refused`.
 - `cbrkit.sim`: Similarity measures for numbers, dates, strings, collections, embeddings, graphs, and taxonomies, aggregated by `AttributeValue` and `Aggregator`.
 - `cbrkit.adapt`: Adaptation functions that modify a case to suit a query, including a rewrite by a language model.
 - `cbrkit.retrieve`: Retrievers by similarity, BM25 or embeddings, grouped retrieval, rank fusion, and rerankers.
@@ -141,7 +141,7 @@ Linear(max_distance=12808.8, min_distance=0.0)
 ```
 
 The sidecar `<name>.cbrkit.json` is UTF-8 JSON with sorted keys that editors validate through an optional `$schema` key.
-It is one of the companions beside a case base, together with the embedding cache `<name>.cbrkit.sqlite` and the lock `<name>.cbrkit.lock`, which hosts derive with `cbrkit.io.companion` and recognize with `cbrkit.io.subject` instead of spelling the names themselves.
+It is one of the companions beside a case base, together with the embedding cache `<name>.cbrkit.sqlite`, which hosts derive with `cbrkit.io.companion` and recognize with `cbrkit.io.subject` instead of spelling the names themselves.
 `cbrkit.io.is_casebase` tells which files and folders may be case bases.
 Hosts that let users edit the sidecar offer the measures of `spec.leaves()` and record the changed decisions with `spec.mark_user`, so a later refinement by a language model keeps them.
 Given the saved sidecar, `spec.infer` returns it as it is or adds inferred decisions for new elements, and `spec.refine` refines it by a language model.

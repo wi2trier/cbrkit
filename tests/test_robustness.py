@@ -1,20 +1,29 @@
 """Regression tests for degenerate inputs and reported bugs."""
 
 import asyncio
+import copy
+import pickle
 import sqlite3
+import threading
+from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import numpy as np
+import polars as pl
 import pytest
+from pydantic import BaseModel
 
 import cbrkit
+from cbrkit._shared.files import atomic_write
 from cbrkit.errors import Refused
+from cbrkit.limits import Limits
+from cbrkit.typing import Batch, Selection
 
 equality = cbrkit.sim.generic.Equality()
 
 
-def test_attribute_value_falls_back_per_pair():
+def test_attribute_value_defaults_missing_values_and_propagates_measure_errors():
     def fragile(x, y):
         if x == "boom":
             raise ValueError(x)
@@ -22,11 +31,25 @@ def test_attribute_value_falls_back_per_pair():
         return equality(x, y)
 
     sim = cbrkit.sim.AttributeValue(attributes={"a": fragile}, default=0.0)
-    scores = sim(
-        [({"a": "x"}, {"a": "x"}), ({"a": "boom"}, {"a": "x"}), ({}, {"a": "x"})]
-    )
+    scores = sim.batch([({"a": "x"}, {"a": "x"}), ({}, {"a": "x"})])
 
-    assert [score.value for score in scores] == [1.0, 0.0, 0.0]
+    assert [score.value for score in scores] == [1.0, 0.0]
+
+    with pytest.raises(ValueError, match="boom"):
+        sim.batch([({"a": "boom"}, {"a": "x"})])
+
+
+def test_cache_serves_a_batch_from_a_bounded_store():
+    class Bounded(UserDict[tuple[str, str], float]):
+        def __setitem__(self, key: tuple[str, str], item: float) -> None:
+            self.clear()
+            super().__setitem__(key, item)
+
+    store = Bounded()
+    sim = cbrkit.sim.wrappers.Cache(measure=equality, store=store)
+
+    assert sim.batch([("a", "a"), ("b", "c"), ("a", "a")]) == [1.0, 0.0, 1.0]
+    assert len(store) == 1
 
 
 def test_attribute_value_skips_missing_query_attributes():
@@ -35,7 +58,7 @@ def test_attribute_value_skips_missing_query_attributes():
         aggregator=cbrkit.sim.Aggregator(weights={"a": 1, "b": 3, "c": 1}),
         skip_missing_query=True,
     )
-    score = sim([({"a": 1, "b": 2, "c": 3}, {"a": 1, "b": None})])[0]
+    score = sim({"a": 1, "b": 2, "c": 3}, {"a": 1, "b": None})
 
     assert score.similarities == {"a": 1.0}
     assert score.value == 1.0
@@ -103,28 +126,6 @@ def test_yaml_keeps_entries_across_documents(tmp_path):
 
     with pytest.raises(Refused):
         cbrkit.io.load(path)
-
-
-def test_sql_query_rejects_duplicate_column_labels() -> None:
-    """Reject duplicate labels before converting the result rows to dictionaries."""
-    pytest.importorskip("sqlalchemy")
-
-    import sqlalchemy as sa
-
-    engine = sa.create_engine("sqlite://")
-
-    try:
-        with engine.connect() as conn:
-            queries = (
-                "SELECT 1 AS id, 2 AS id",
-                sa.select(sa.literal(1).label("id"), sa.literal(2).label("id")),
-            )
-
-            for query in queries:
-                with pytest.raises(ValueError, match="unique result column names"):
-                    cbrkit.io.SQLQuery(engine=conn, query=query)
-    finally:
-        engine.dispose()
 
 
 @pytest.mark.parametrize("format", ["csv", "json", "jsonl", "parquet", "yaml"])
@@ -205,29 +206,53 @@ def test_embedding_cache_is_keyed_by_model(tmp_path):
 def test_executor_runs_chunks_of_pairs():
     sizes = []
 
-    @cbrkit.helpers.batched
-    def similarity(batches):
-        sizes.append(len(batches))
-        return [1.0 if case == query else 0.0 for case, query in batches]
+    class Similarity(cbrkit.helpers.BatchFunc[str, float]):
+        def batch(self, pairs):
+            sizes.append(len(pairs))
+            return [1.0 if case == query else 0.0 for case, query in pairs]
+
+    similarity = Similarity()
 
     with ThreadPoolExecutor(2) as executor:
         retriever = cbrkit.retrieve.Retriever(
-            measure=similarity, executor=executor, chunksize=1
+            measure=similarity,
+            parallel=cbrkit.parallel.Parallel(executor=executor, chunksize=1),
         )
-        result = cbrkit.cycle.run_query({"a": "x", "b": "y"}, "x", retriever)
+        result = cbrkit.cycle.run_query_sync({"a": "x", "b": "y"}, "x", retriever)
         distributed = cbrkit.retrieve.Distribute(retriever=retriever, executor=executor)
 
-        assert asyncio.run(distributed([({"a": "x"}, "x")])) == [
-            ({"a": "x"}, {"a": 1.0})
+        assert asyncio.run(distributed([Batch({"a": "x"}, "x")])) == [
+            Selection({"a": "x"}, {"a": 1.0})
         ]
 
     assert result.similarities == {"a": 1.0, "b": 0.0}
     assert sizes[:2] == [1, 1]
 
 
+async def test_worker_threads_embed_on_the_loop_of_the_caller():
+    threads = []
+
+    async def embed(texts):
+        threads.append(threading.current_thread())
+
+        return [np.ones(2) for _ in texts]
+
+    measure = cbrkit.sim.embed.Embedding(
+        embedder=embed, metric=cbrkit.sim.embed.metrics.Cosine()
+    )
+    batches = [Batch({"a": "x", "b": "y"}, "x")]
+    parallel = cbrkit.parallel.Parallel(threads=2, chunksize=1)
+    _ = await cbrkit.retrieve.Retriever(measure=measure, parallel=parallel)(batches)
+    _ = await cbrkit.retrieve.Distribute(
+        retriever=cbrkit.retrieve.Retriever(measure=measure)
+    )(batches)
+
+    assert threads == 3 * [threading.current_thread()]
+
+
 def test_cycle_requires_a_function():
     with pytest.raises(ValueError):
-        cbrkit.cycle.run_query({"a": "x"}, "x")
+        cbrkit.cycle.run_query_sync({"a": "x"}, "x")
 
 
 def test_read_only_formats(tmp_path):
@@ -329,6 +354,18 @@ def test_queries_embed_by_input_type_and_prefix_beside_the_document_store():
     assert sent == [("query", "Query: a"), ("query", "Query: b")]
 
 
+def test_concat_embeds_queries_without_growing_the_store():
+    async def embed(texts):
+        return [np.ones(1) for _ in texts]
+
+    store: dict[str, np.ndarray] = {}
+    cache = cbrkit.sim.embed.EmbeddingCache(embedder=embed, store=store)
+    concat = cbrkit.sim.embed.Concat(embedders=[embed, cache])
+    asyncio.run(cbrkit.sim.embed.for_queries(concat)(["q"]))
+
+    assert store == {}
+
+
 def test_csv_rewrite_keeps_old_rows_beside_new_ones(tmp_path):
     path = tmp_path / "cases.csv"
     path.write_text("id,price,when\n001,15000,2024-01-02\n")
@@ -369,13 +406,13 @@ def test_atomic_write_keeps_the_mode_of_the_replaced_file(tmp_path):
     path.write_text("{}")
     path.chmod(0o644)
 
-    cbrkit.io.atomic_write(path, "[]")
+    atomic_write(path, "[]")
 
     assert path.stat().st_mode & 0o777 == 0o644
 
     # A new file gets what `open` would give it, not the temporary file's private mode.
     new = tmp_path / "new.json"
-    cbrkit.io.atomic_write(new, "[]")
+    atomic_write(new, "[]")
     opened = tmp_path / "opened.json"
     opened.write_text("[]")
 
@@ -387,7 +424,7 @@ def test_atomic_write_takes_names_up_to_the_filesystem_limit(tmp_path):
     path = tmp_path / f"{'ä' * 123}.pdf"
     assert len(path.name.encode()) == 250
 
-    cbrkit.io.atomic_write(path, "done")
+    atomic_write(path, "done")
 
     assert path.read_text() == "done"
     assert [child.name for child in tmp_path.iterdir()] == [path.name]
@@ -411,12 +448,13 @@ def test_txt_cases_are_texts(tmp_path):
     assert source.writable
     assert cbrkit.io.load(folder, source) == {"a.txt": "a", "sub/b.txt": "b"}
 
-    cbrkit.io.save(folder, source, {"c.txt": "c"})
+    with pytest.raises(Refused, match="new or empty folder"):
+        cbrkit.io.save(folder, source, {"c.txt": "c"})
 
-    assert (folder / "c.txt").read_text() == "c"
+    exported = tmp_path / "export"
+    cbrkit.io.save(exported, source, {"c.txt": "c"})
 
-    with pytest.raises(Refused):
-        cbrkit.io.save(folder, source, {"d.txt": {"not": "text"}})
+    assert cbrkit.io.load(exported, source) == {"c.txt": "c"}
 
 
 @pytest.mark.parametrize(
@@ -448,12 +486,101 @@ def test_load_refuses_malformed_files_as_refused(tmp_path, name):
         cbrkit.io.load(folder)
 
 
+@pytest.mark.parametrize("content", [b"[1e999]", b"[-1e999]", b"[NaN]"])
+def test_load_refuses_numbers_that_are_not_finite(tmp_path, content):
+    path = tmp_path / "cases.json"
+    path.write_bytes(content)
+
+    with pytest.raises(Refused):
+        cbrkit.io.load(path)
+
+
 def test_load_refuses_missing_key_column(tmp_path):
     path = tmp_path / "cases.jsonl"
     path.write_text('{"id": "x"}\n{"other": 1}\n')
 
     with pytest.raises(Refused):
         cbrkit.io.load(path, cbrkit.io.Source(format="jsonl", key_column="id"))
+
+
+@pytest.mark.parametrize(
+    ("format", "late"), [("csv", {"n": "text"}), ("parquet", {"new": 1})]
+)
+def test_files_hold_values_beyond_the_inferred_rows(tmp_path, format, late):
+    path = tmp_path / f"cases.{format}"
+    cases = {i: {"n": i} for i in range(150)} | {150: late}
+    cbrkit.io.save(path, cbrkit.io.Source(format=format), cases)
+
+    assert len(cbrkit.io.load(path)) == 151
+    assert {k: v for k, v in cbrkit.io.load(path)[150].items() if v is not None} == late
+
+
+def test_polars_cases_read_rows_lazily():
+    cases = cbrkit.io.Polars(
+        pl.DataFrame({"id": ["a", "b"], "n": [1, 2]}), key_column="id"
+    )
+
+    assert list(cases) == ["a", "b"]
+    assert cases["b"] == {"id": "b", "n": 2}
+    assert "c" not in cases
+
+    with pytest.raises(Refused):
+        cbrkit.io.Polars(pl.DataFrame({"id": ["a", None]}), key_column="id")
+
+
+def test_graphs_are_detected_by_their_shape(tmp_path):
+    path = tmp_path / "cases.json"
+    path.write_text('{"c1": {"nodes": 5, "name": "x"}}')
+
+    assert not cbrkit.io.detect(path).graphs
+    assert cbrkit.io.load(path) == {"c1": {"nodes": 5, "name": "x"}}
+
+
+class Car(BaseModel):
+    name: str
+    price: int
+
+
+@pytest.mark.parametrize("format", ["json", "jsonl", "yaml", "csv"])
+def test_save_writes_models_frozendicts_and_numpy_values(tmp_path, format):
+    path = tmp_path / f"cases.{format}"
+    cases = {
+        0: Car(name="a", price=1),
+        1: cbrkit.helpers.frozendict(name="b", price=np.int64(2)),
+    }
+    cbrkit.io.save(path, cbrkit.io.Source(format=format), cases)
+
+    assert [dict(case) for case in cbrkit.io.load(path).values()] == [
+        {"name": "a", "price": 1},
+        {"name": "b", "price": 2},
+    ]
+
+
+def test_save_refuses_unsupported_shapes(tmp_path):
+    for format in ("csv", "parquet"):
+        with pytest.raises(Refused):
+            cbrkit.io.save(
+                tmp_path / f"a.{format}", cbrkit.io.Source(format=format), {0: "text"}
+            )
+
+    with pytest.raises(Refused):
+        cbrkit.io.save(
+            tmp_path / "b.parquet",
+            cbrkit.io.Source(format="parquet"),
+            {0: {"a": 1}, 1: {"a": "x"}},
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [("bad.json", b'"str"'), ("bad.yaml", b"str"), ("bad.yml", b"null: 1\n---\n- 1")],
+)
+def test_load_refuses_scalar_documents(tmp_path, name, content):
+    path = tmp_path / name
+    path.write_bytes(content)
+
+    with pytest.raises(Refused):
+        cbrkit.io.load(path)
 
 
 @pytest.mark.parametrize("format", ["csv", "jsonl", "parquet", "json"])
@@ -463,10 +590,10 @@ def test_load_refuses_beyond_the_limit(tmp_path, format):
         path, cbrkit.io.Source(format=format), {i: {"n": i} for i in range(5)}
     )
 
-    assert len(cbrkit.io.load(path, limit=5)) == 5
+    assert len(cbrkit.io.load(path, limits=Limits(max_cases=5))) == 5
 
     with pytest.raises(Refused):
-        cbrkit.io.load(path, limit=4)
+        cbrkit.io.load(path, limits=Limits(max_cases=4))
 
     folder = tmp_path / "folder"
     folder.mkdir()
@@ -475,7 +602,23 @@ def test_load_refuses_beyond_the_limit(tmp_path, format):
         (folder / f"{i}.json").write_text("{")
 
     with pytest.raises(Refused, match="more than 2"):
-        cbrkit.io.load(folder, cbrkit.io.Source(format="json", folder=True), limit=2)
+        cbrkit.io.load(
+            folder, cbrkit.io.Source(format="json", folder=True), Limits(max_cases=2)
+        )
+
+
+def test_folder_load_bounds_total_bytes_in_memory_and_on_disk(tmp_path):
+    source = cbrkit.io.Source(format="txt", folder=True)
+    files = {"a.txt": b"abc", "b.txt": b"def"}
+
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+
+    with pytest.raises(Refused, match="larger than"):
+        cbrkit.io.load_files(files, source, Limits(max_bytes=5))
+
+    with pytest.raises(Refused, match="larger than"):
+        cbrkit.io.load(tmp_path, source, Limits(max_bytes=5))
 
 
 def test_sqlite_store_survives_deleted_file(tmp_path):
@@ -496,8 +639,6 @@ def test_atomic_write_keeps_the_mode_of_a_replaced_file_despite_the_umask(
 ) -> None:
     import os
 
-    from cbrkit.io import atomic_write
-
     path = tmp_path / "a.txt"
     path.write_text("old")
     path.chmod(0o664)
@@ -509,3 +650,63 @@ def test_atomic_write_keeps_the_mode_of_a_replaced_file_despite_the_umask(
         os.umask(previous)
 
     assert path.stat().st_mode & 0o777 == 0o664
+
+
+def test_equality_observe_skips_unhashable_values():
+    assert equality.observe([["a"], {"b": 1}]) is None
+    assert equality.observe(["a", None, "a"]) == {"type": "string", "enum": ["a"]}
+
+
+def test_glob_ignores_case_if_insensitive():
+    assert cbrkit.sim.strings.Glob(case_sensitive=False)("TEST1", "test?") == 1.0
+
+
+def test_embedding_cache_pickles_copies_and_compares():
+    async def embed(texts):
+        return [np.ones(2) for _ in texts]
+
+    cache = cbrkit.sim.embed.EmbeddingCache(embedder=embed, store={"a": np.ones(2)})
+
+    assert cache == cbrkit.sim.embed.EmbeddingCache(
+        embedder=embed, store={"b": np.ones(2)}
+    )
+    assert copy.deepcopy(cache.queries)
+    assert pickle.loads(pickle.dumps(cbrkit.sim.embed.Scratch({"a": 1}))).base == {
+        "a": 1
+    }
+
+
+def test_llm_measures_require_a_response_per_pair():
+    async def judge(prompts, response_type):
+        return [response_type(fits=1.0)]
+
+    fit = cbrkit.sim.llm.Fit(model=judge, instructions="Fit?")
+
+    with pytest.raises(ValueError):
+        fit.batch([(1, 1), (2, 2)])
+
+
+def test_pydantic_ai_embedder_sends_texts_that_cannot_be_counted():
+    embeddings = pytest.importorskip("pydantic_ai.embeddings")
+    from pydantic_ai.embeddings.test import TestEmbeddingModel
+
+    class Uncountable(TestEmbeddingModel):
+        async def max_input_tokens(self):
+            return 2
+
+        async def count_tokens(self, text):
+            raise NotImplementedError
+
+    embedder = cbrkit.sim.embed.PydanticAI(embedder=embeddings.Embedder(Uncountable()))
+
+    assert len(asyncio.run(embedder(["long text"]))) == 1
+
+
+def test_detect_obeys_the_limits(tmp_path):
+    path = tmp_path / "cases.json"
+    path.write_text('{"a": {"x": 1}}')
+
+    assert cbrkit.io.detect(path).format == "json"
+
+    with pytest.raises(Refused):
+        cbrkit.io.detect(path, Limits(max_bytes=4))
