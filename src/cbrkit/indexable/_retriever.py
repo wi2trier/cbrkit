@@ -1,18 +1,29 @@
 """Shared skeletons of the retrievers that search a storage backend."""
 
-import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, Protocol, override
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, replace
+from typing import Protocol, assert_never, override
+
+import numpy as np
 
 from .._phase import Ranking
-from .._util import RRF_K, fuse_rankings
+from .._shared.aio import invoke_counted
+from .._shared.fusion import RRF_K
+from .._util import fuse_rankings
+from ..aio import gather
 from ..sim.embed import for_queries
-from ..typing import AsyncCbrFunc, Batches, EmbeddingFunc, NumpyArray, Results
-
-type IndexType = Literal["dense", "sparse", "hybrid"]
-"""What a storage indexes, embeddings, full text, or both, which decides the searches it supports."""
+from ..typing import (
+    Batch,
+    Casebase,
+    CbrFunc,
+    EmbeddingFunc,
+    NumpyArray,
+    Selection,
+    SimMap,
+    Unbounded,
+    problem,
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -39,100 +50,90 @@ class Hybrid:
 
 
 type Search = Dense | Sparse | Hybrid
-"""How a storage retriever searches, a dense, sparse or hybrid search."""
+"""A dense, sparse, or hybrid search, which a storage indexes for and its retrievers run by default.
+
+A storage takes it as its `index`, so it keeps the dense vector index of a `Dense` or `Hybrid` search
+and the full-text index of a `Sparse` or `Hybrid` one, and a retriever takes it as its `search` to run another.
+"""
+
+type Ranked[K] = Sequence[tuple[Casebase[K, str], SimMap[K, float]]]
+"""The cases and their scores that a search finds for every query."""
+
+type Keys[K] = Sequence[Collection[K] | None]
+"""The keys that each query is restricted to, None for the whole storage."""
 
 
-def default_search(index_type: IndexType) -> Search:
-    """The search that uses everything a storage indexes, which its retrievers run if given no search.
-
-    Args:
-        index_type: What the storage indexes.
-
-    Examples:
-        >>> default_search("hybrid")
-        Hybrid(k=60, weights=(0.7, 0.3))
-    """
-    match index_type:
-        case "dense":
-            return Dense()
-        case "sparse":
-            return Sparse()
-        case "hybrid":
-            return Hybrid()
-
-
-def has_dense(index_type: IndexType) -> bool:
-    """Whether a storage of this index type keeps a dense vector index.
+def has_dense(index: Search) -> bool:
+    """Whether a storage with this index keeps a dense vector index.
 
     Examples:
-        >>> has_dense("hybrid"), has_dense("sparse")
+        >>> has_dense(Hybrid()), has_dense(Sparse())
         (True, False)
     """
-    return index_type in ("dense", "hybrid")
+    return isinstance(index, Dense | Hybrid)
 
 
-def has_sparse(index_type: IndexType) -> bool:
-    """Whether a storage of this index type keeps a sparse full-text index.
+def has_sparse(index: Search) -> bool:
+    """Whether a storage with this index keeps a sparse full-text index.
 
     Examples:
-        >>> has_sparse("hybrid"), has_sparse("dense")
+        >>> has_sparse(Hybrid()), has_sparse(Dense())
         (True, False)
     """
-    return index_type in ("sparse", "hybrid")
+    return isinstance(index, Sparse | Hybrid)
 
 
 def check_embedder(
-    index_type: IndexType, embedder: EmbeddingFunc[str, NumpyArray] | None
+    index: Search, embedder: EmbeddingFunc[str, NumpyArray] | None
 ) -> None:
     """Raises a `ValueError` if a dense index has no embedder."""
-    if has_dense(index_type) and embedder is None:
-        raise ValueError(f"embedder is required for index_type={index_type!r}")
+    if has_dense(index) and embedder is None:
+        raise ValueError(f"embedder is required for index={index!r}")
 
 
 def dense_embedder(
-    index_type: IndexType, embedder: EmbeddingFunc[str, NumpyArray] | None
+    index: Search, embedder: EmbeddingFunc[str, NumpyArray] | None
 ) -> EmbeddingFunc[str, NumpyArray] | None:
     """The embedder of a storage that keeps a dense vector index, None for one that keeps none.
 
     Examples:
-        >>> dense_embedder("sparse", print) is None, dense_embedder("hybrid", print) is print
+        >>> dense_embedder(Sparse(), print) is None, dense_embedder(Hybrid(), print) is print
         (True, True)
     """
-    return embedder if has_dense(index_type) else None
+    return embedder if has_dense(index) else None
 
 
-async def embed_rows(
-    embedder: EmbeddingFunc[str, NumpyArray],
-    rows: Sequence[dict[str, Any]],
-    text_column: str,
-    vector_key: str,
-    encode: Callable[[NumpyArray], Any],
-) -> None:
-    """Stores the encoded embedding of the text of every row under `vector_key`."""
-    texts = [row[text_column] for row in rows]
+async def embed_texts(
+    embedder: EmbeddingFunc[str, NumpyArray], texts: Sequence[str]
+) -> list[NumpyArray]:
+    """The embedding of every text.
 
-    for row, vec in zip(rows, await embedder(texts), strict=True):
-        row[vector_key] = encode(vec)
+    Raises:
+        ValueError: If the embedder returns another number of vectors than texts.
+    """
+    return [np.asarray(vector) for vector in await invoke_counted(embedder, texts)]
 
 
-class _VectorStorage(Protocol):
-    """Storage that a retriever searches."""
+class VectorStorage(Protocol):
+    """A storage with an embedder and the `Search` it indexes for, which a vector retriever searches."""
 
     @property
     def embedder(self) -> EmbeddingFunc[str, NumpyArray] | None: ...
 
     @property
-    def index_type(self) -> IndexType: ...
+    def index(self) -> Search: ...
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class VectorStorageRetriever[K, St: _VectorStorage](
-    Ranking, AsyncCbrFunc[K, str, float], ABC
+class VectorStorageRetriever[K, St: VectorStorage](
+    Ranking, CbrFunc[K, str, float], ABC
 ):
     """Skeleton of the retrievers of storages with dense, sparse and hybrid search.
 
-    It searches its storage and ignores the cases it is given,
-    so it comes first and `cbrkit.cycle.run` gets None as the source.
+    It searches its storage, restricted to the keys of the cases it is given unless they are `cbrkit.typing.Unbounded`,
+    so it usually comes first and `cbrkit.cycle.run` gets None as the source,
+    since a restriction to every case of a large storage is costly.
+    A casebase that is empty otherwise yields no hits.
     Subclasses provide the leaves `_search_dense` and `_search_sparse`,
     whose rankings `_search_hybrid` fuses unless a backend searches both at once.
     It keeps the best cases by the fields of `cbrkit.retrieve.Ranking`, normalized by default.
@@ -142,29 +143,47 @@ class VectorStorageRetriever[K, St: _VectorStorage](
         search: How the storage is searched, everything it indexes if None.
         query_embedder: Embeds the queries, the `embedder` of the storage if None.
         normalize_scores: Scale the scores of every query to between 0 and 1.
+        oversample: Factor of the limit that each ranking of a hybrid search returns before the fusion.
     """
 
     storage: St
     search: Search | None = None
     query_embedder: EmbeddingFunc[str, NumpyArray] | None = None
     normalize_scores: bool = True
+    oversample: int = 4
 
     @override
-    async def __call__(self, batches: Batches[K, str], /) -> Results[K, str]:
-        queries = [query for _, query in batches]
+    async def __call__(
+        self, batches: Sequence[Batch[K, str]], /
+    ) -> Sequence[Selection[K, str]]:
+        queries = [problem(query) for _, query in batches]
 
         if not queries:
-            return [({}, {}) for _ in queries]
+            return []
 
-        match self.search or default_search(self.storage.index_type):
+        keys = [
+            None if isinstance(casebase, Unbounded) else casebase.keys()
+            for casebase, _ in batches
+        ]
+
+        search = self.search or self.storage.index
+
+        match search:
             case Dense():
-                results = await self._search_dense(queries)
+                results = await self._search_dense(queries, keys)
             case Sparse():
-                results = await self._search_sparse(queries)
-            case Hybrid() as search:
-                results = await self._search_hybrid(queries, search)
+                results = await self._search_sparse(queries, keys)
+            case Hybrid():
+                results = await self._search_hybrid(queries, keys, search)
+            case _:
+                assert_never(search)
 
         return self.select(results)
+
+    @property
+    def _wide_limit(self) -> int | None:
+        """The limit of each ranking of a hybrid search before the fusion."""
+        return None if self.limit is None else self.limit * self.oversample
 
     async def _embed(self, queries: Sequence[str]) -> Sequence[NumpyArray]:
         """Embed the queries with `query_embedder` or the `embedder` of the storage."""
@@ -173,19 +192,24 @@ class VectorStorageRetriever[K, St: _VectorStorage](
         if embedder is None:
             raise ValueError("A dense search needs an embedder")
 
-        return await for_queries(embedder)(queries)
+        return await embed_texts(for_queries(embedder), queries)
 
     @abstractmethod
-    async def _search_dense(self, queries: Sequence[str]) -> Results[K, str]: ...
+    async def _search_dense(
+        self, queries: Sequence[str], keys: Keys[K]
+    ) -> Ranked[K]: ...
 
     @abstractmethod
-    async def _search_sparse(self, queries: Sequence[str]) -> Results[K, str]: ...
+    async def _search_sparse(
+        self, queries: Sequence[str], keys: Keys[K]
+    ) -> Ranked[K]: ...
 
     async def _search_hybrid(
-        self, queries: Sequence[str], search: Hybrid
-    ) -> Results[K, str]:
-        dense, sparse = await asyncio.gather(
-            self._search_dense(queries), self._search_sparse(queries)
+        self, queries: Sequence[str], keys: Keys[K], search: Hybrid
+    ) -> Ranked[K]:
+        wide = replace(self, limit=self._wide_limit)
+        dense, sparse = await gather(
+            lambda run: run(queries, keys), [wide._search_dense, wide._search_sparse]
         )
 
         return [
@@ -197,14 +221,15 @@ class VectorStorageRetriever[K, St: _VectorStorage](
 __all__ = [
     "Dense",
     "Hybrid",
-    "IndexType",
+    "Keys",
+    "Ranked",
     "Search",
     "Sparse",
+    "VectorStorage",
     "VectorStorageRetriever",
     "check_embedder",
-    "default_search",
     "dense_embedder",
-    "embed_rows",
+    "embed_texts",
     "has_dense",
     "has_sparse",
 ]

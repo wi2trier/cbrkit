@@ -3,12 +3,14 @@
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
-from typing import Any, ClassVar, Literal, override
+from operator import neg
+from typing import Any, Literal, override
 
 import numpy as np
 import sqlalchemy as sa
 from pgvector.sqlalchemy import HALFVEC
 from pgvector.sqlalchemy import Vector as PGVECTOR
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -16,18 +18,11 @@ from .._util import identity
 from ..errors import Refused
 from ..helpers import dist2sim
 from ..sim.embed.metrics import Cosine, Dot, Euclidean
-from ..typing import EmbeddingFunc, NumpyArray
+from ..typing import Casebase, NumpyArray
 from ._common import VectorMetric
-from ._retriever import (
-    IndexType,
-    check_embedder,
-    dense_embedder,
-    embed_rows,
-    has_dense,
-    has_sparse,
-)
-from ._sqlalchemy import SQLAlchemy
-from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever, check_vectors
+from ._retriever import has_dense, has_sparse
+from ._sql import Prepared, SQLStorage
+from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
 # vector_type -> (HNSW opclass prefix, SQLAlchemy column type).  Both
 # float32 (`vector`) and half-precision (`halfvec`, ~2x smaller) share the
@@ -50,25 +45,13 @@ def _recastable(live: Any, declared: Any) -> bool:
     )
 
 
-@dataclass(slots=True, frozen=True)
-class _PGMetric:
-    """Per-metric pgvector configuration."""
-
-    ops_suffix: str
-    """Operator-class suffix, the full HNSW opclass is
-    `f"{type_prefix}_{ops_suffix}_ops"` (e.g. `vector_cosine_ops`,
-    `halfvec_cosine_ops`)."""
-    distance_attr: str
-    """`pgvector.sqlalchemy` comparator method returning the distance expression."""
-    sim_from_distance: Callable[[float], float]
-    """Convert a raw pgvector distance to a similarity score."""
-
-
-_PG_METRICS: Mapping[type[VectorMetric], _PGMetric] = {
-    Cosine: _PGMetric("cosine", "cosine_distance", dist2sim),
-    Dot: _PGMetric("ip", "max_inner_product", lambda d: -d),
-    Euclidean: _PGMetric("l2", "l2_distance", dist2sim),
+_PG_METRICS: Mapping[type[VectorMetric], tuple[str, str, Callable[[float], float]]] = {
+    Cosine: ("cosine", "cosine_distance", dist2sim),
+    Dot: ("ip", "max_inner_product", neg),
+    Euclidean: ("l2", "l2_distance", dist2sim),
 }
+"""Per metric the operator-class suffix of the HNSW opclass, such as `vector_cosine_ops` and `halfvec_cosine_ops`,
+the `pgvector.sqlalchemy` comparator method that returns the distance, and the similarity of a distance."""
 
 
 def _fts_configs(config: Sequence[str]) -> tuple[str, ...]:
@@ -132,10 +115,10 @@ def tsvector_computed(source: str, config: Sequence[str] = ("simple",)) -> sa.Co
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
+class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
     """PostgreSQL/pgvector tabular storage.
 
-    Extends `SQLAlchemy` with two system columns derived from
+    Extends `SQLStorage` with two system columns derived from
     the inherited `value_column` (the embeddable text column):
 
     - `vector_column` carries a dense embedding (computed in Python via
@@ -160,7 +143,7 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             scope=Unscoped.TABLE,
         )
         await storage.create()
-        await storage.put_index({"a": "red sedan"})
+        await put_index(storage, {"a": "red sedan"})
 
     For typed rows, pass a SQLAlchemy mapped `model` (host-created) that
     declares the re-exported `PGVECTOR` and `TSVECTOR` columns
@@ -187,17 +170,12 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
     it fits the live index columns to their declaration and rebuilds the vectors once what made them changed.
 
     Args:
-        vector_column: Column of the embeddings.
         tsvector_column: Column of the generated `TSVECTOR`, underscored to mark it as owned by cbrkit.
-        vector_dim: Embedding dimension, required for `manage_schema=True`
-            and an `index_type` of `"dense"` or `"hybrid"`.
         vector_type: Stored element type, `"float32"` (`vector`, exact)
             or `"halfvec"` (half precision, ~2x smaller with negligible
             recall loss).  Both share the same distance metrics, for a
             host-supplied `model`, declare the column with the matching
             re-exported type (`PGVECTOR` / `HALFVEC`).
-        index_type: `"dense"` (HNSW only), `"sparse"` (GIN only), or
-            `"hybrid"` (both).
         tsvector_config: PostgreSQL FTS configurations for the
             `tsvector_column` generator and the matching query
             `tsquery`.  Defaults to the language-agnostic `"simple"`
@@ -208,90 +186,84 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             indexing.
         metric: Distance metric used by the HNSW index (and mirrored
             at search time by the retriever), `Cosine`, `Dot`, or `Euclidean`.
-        embedder: Embedding function.  Required for `"dense"` /
-            `"hybrid"` index types.
     """
 
-    _PARAM_LIMIT: ClassVar[int] = 65_535
-
-    vector_column: str = "vector"
     tsvector_column: str = "_tsvec"
-    vector_dim: int | None = None
     vector_type: Literal["float32", "halfvec"] = "float32"
-    index_type: IndexType = "dense"
     tsvector_config: tuple[str, ...] = ("simple",)
     metric: VectorMetric = field(default_factory=Cosine)
-    embedder: EmbeddingFunc[str, NumpyArray] | None = None
 
-    def _validate_init(self) -> None:
-        super(Pgvector, self)._validate_init()
-        check_vectors("pgvector", self.value_column, self.vector_dim)
-        check_embedder(self.index_type, self.embedder)
-
-        if (
-            self.manage_schema
-            and self._builds_own_schema
-            and has_dense(self.index_type)
-            and self.vector_dim is None
-        ):
+    def __post_init__(self) -> None:
+        if self._manages_table and has_dense(self.index) and self.vector_dim is None:
             raise ValueError(
                 "vector_dim is required when manage_schema=True and "
-                f"index_type={self.index_type!r}"
+                f"index={self.index!r}"
             )
 
-        if has_sparse(self.index_type):
+        if has_sparse(self.index):
             _fts_configs(self.tsvector_config)
+
+        super().__post_init__()
+
+    @override
+    def _build_table(self) -> sa.Table:
+        table = super()._build_table()
+
+        for column in self._system_columns():
+            table.append_column(column)
+
+        return table
 
     def _system_columns(self) -> Sequence[sa.Column[Any]]:
         cols: list[sa.Column[Any]] = []
-        if has_dense(self.index_type):
-            assert self.vector_dim is not None
+        if has_dense(self.index):
             _, col_type = _PG_VECTOR_TYPES[self.vector_type]
             cols.append(
                 sa.Column(self.vector_column, col_type(self.vector_dim), nullable=False)
             )
-        if has_sparse(self.index_type):
-            assert self.value_column is not None
+        if has_sparse(self.index):
             cols.append(
                 sa.Column(
                     self.tsvector_column,
                     TSVECTOR(),
-                    tsvector_computed(self.value_column, self.tsvector_config),
+                    tsvector_computed(self.text_column, self.tsvector_config),
                     nullable=False,
                 )
             )
         return cols
 
     def _system_column_names(self) -> frozenset[str]:
-        names: set[str] = set()
-        if has_dense(self.index_type):
-            names.add(self.vector_column)
-        if has_sparse(self.index_type):
-            names.add(self.tsvector_column)
-        return frozenset(names)
+        return frozenset(column.name for column in self._system_columns())
 
-    def _pre_create_ddl(self, sync_conn: sa.Connection) -> None:
-        if has_dense(self.index_type):
-            sync_conn.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+    @override
+    def _payload_column_names(self, table: sa.Table, key: str) -> tuple[str, ...]:
+        system = self._system_column_names()
+
+        return tuple(
+            name
+            for name in super()._payload_column_names(table, key)
+            if name not in system
+        )
 
     def _system_indexes(self, column: str) -> list[sa.Index]:
         """The indexes of a system column, those the host declares or else the one cbrkit names."""
-        target = self._table.c[column]
+        target = self.sa_table.c[column]
 
         if declared := [
             index
-            for index in self._table.indexes
+            for index in self.sa_table.indexes
             if index.columns.contains_column(target)
         ]:
             return declared
 
         if column == self.vector_column:
             prefix, _ = _PG_VECTOR_TYPES[self.vector_type]
-            opclass = f"{prefix}_{_PG_METRICS[type(self.metric)].ops_suffix}_ops"
+            ops, _, _ = _PG_METRICS[type(self.metric)]
+            opclass = f"{prefix}_{ops}_ops"
 
             return [
                 sa.Index(
-                    f"ix_{self._table.name}_{column}",
+                    f"ix_{self.sa_table.name}_{column}",
                     target,
                     postgresql_using="hnsw",
                     postgresql_ops={column: opclass},
@@ -299,104 +271,120 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             ]
 
         return [
-            sa.Index(f"ix_{self._table.name}_{column}", target, postgresql_using="gin")
+            sa.Index(
+                f"ix_{self.sa_table.name}_{column}", target, postgresql_using="gin"
+            )
         ]
 
-    def _create_system_indexes(self, sync_conn: sa.Connection) -> None:
+    @override
+    def _create_schema(self, sync_conn: sa.Connection) -> None:
+        if not self._manages_table:
+            return
+
+        if has_dense(self.index):
+            sync_conn.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+
+        super()._create_schema(sync_conn)
+
         for column in self._system_column_names():
             for index in self._system_indexes(column):
                 index.create(sync_conn, checkfirst=True)
 
-    async def _populate_system_columns(self, rows: list[dict[str, Any]]) -> None:
-        """Embed the text column into the vector column of each row.
-
-        The vector stays an `numpy.ndarray` rather than being flattened
-        to `list[float]`: `VECTOR` and `HALFVEC` both bind an
-        ndarray to the identical literal, and a page of them is an order of
-        magnitude smaller in memory (a 384-dim row is ~1.6 kB as float32
-        against ~12 kB as boxed Python floats).  That matters wherever a page
-        is held rather than written straight through, see
-        `SQLAlchemy.reindex`.
-        """
-        assert self.value_column is not None
-
-        if (embedder := dense_embedder(self.index_type, self.embedder)) is not None:
-            await embed_rows(
-                embedder, rows, self.value_column, self.vector_column, np.asarray
-            )
-
     @override
-    async def _reuse_system_columns(
-        self, rows: list[dict[str, Any]], where: sa.ColumnElement[bool]
-    ) -> list[dict[str, Any]]:
-        """Copy the embedding of the rows matching `where` into the `rows` of the same text, returning the rest to embed.
+    async def prepare(
+        self,
+        data: Casebase[K, V],
+        /,
+        *,
+        reuse: sa.ColumnElement[bool] | None = None,
+    ) -> Prepared:
+        """Encode `data` and embed it, outside any transaction, see `SQLStorage.prepare`.
 
+        With `reuse`, a row whose text a row matching it already holds takes the embedding of that row,
+        such as the one of a chunk a document still has, instead of embedding it again.
         An embedding is a function of its text alone, since `reconcile` rebuilds them all once what makes them changed.
+        Only `Pgvector` reuses embeddings, since its vectors are columns of the rows that `reuse` matches,
+        while `SQLiteVec` keeps them in shadow tables.
         """
-        if not has_dense(self.index_type):
-            return rows
+        if reuse is None or not data or not has_dense(self.index):
+            return await super().prepare(data)
 
-        assert self.value_column is not None
-        text, vector = (
-            self._table.c[self.value_column],
-            self._table.c[self.vector_column],
+        rows = self._encode(data)
+        held = await self._held_vectors(rows, reuse)
+        text = self.text_column
+        fresh = iter(await self._embed([row for row in rows if row[text] not in held]))
+
+        return Prepared(
+            rows,
+            [held[row[text]] if row[text] in held else next(fresh) for row in rows],
         )
 
-        values = list({row[self.value_column] for row in rows})
+    async def _held_vectors(
+        self, rows: Sequence[Mapping[str, Any]], where: sa.ColumnElement[bool]
+    ) -> dict[str, NumpyArray]:
+        """The embedding of each text of the `rows` that a row matching `where` holds."""
+        text, vector = (
+            self.sa_table.c[self.text_column],
+            self.sa_table.c[self.vector_column],
+        )
+        values = list({row[self.text_column] for row in rows})
         stmt = sa.select(text, vector).where(
-            self._scoped(where),
+            self.scoped(where),
+            vector.is_not(None),
             text == sa.any_(sa.bindparam("values", values, type_=ARRAY(text.type))),
         )
 
         async with self.engine.connect() as conn:
-            held = {value: embedding for value, embedding in await conn.execute(stmt)}
+            return {value: embedding for value, embedding in await conn.execute(stmt)}
 
-        pending: list[dict[str, Any]] = []
+    @override
+    async def _do_upsert(self, conn: AsyncConnection, prepared: Prepared) -> None:
+        rows = prepared.rows
 
-        for row in rows:
-            if (embedding := held.get(row[self.value_column])) is None:
-                pending.append(row)
-            else:
-                row[self.vector_column] = embedding
+        if prepared.vectors:
+            rows = [
+                row | {self.vector_column: vector}
+                for row, vector in zip(rows, prepared.vectors, strict=True)
+            ]
 
-        return pending
+        await self._upsert(conn, rows)
 
+    @override
+    def _insert(self) -> postgresql.Insert:
+        return postgresql.insert(self.sa_table)
+
+    @override
+    async def _lock_writers(self, conn: AsyncConnection) -> None:
+        """Locks the table in a mode that admits readers but no other writer."""
+        table = conn.dialect.identifier_preparer.format_table(self.sa_table)
+        await conn.execute(sa.text(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
+
+    @override
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
         """Match `keys` through `= ANY(:keys)`, one array parameter for any count."""
         if not keys:
             return
 
-        kc = self._table.c[self.key]
+        kc = self.sa_table.c[self.key]
         yield kc == sa.any_(sa.bindparam("keys", list(keys), type_=ARRAY(kc.type)))
 
-    @property
-    def _reindexed(self) -> bool:
-        """Whether `reindex` re-embeds the rows, the generated `TSVECTOR` needs no rebuild."""
-        return has_dense(self.index_type)
-
-    async def _write_index(
-        self, conn: AsyncConnection, rows: list[dict[str, Any]]
-    ) -> None:
+    @override
+    async def _write_index(self, conn: AsyncConnection, prepared: Prepared) -> None:
         """UPDATE the vector column of every row whose text is still unchanged.
 
         Matching on the text as well as the key makes this a compare-and-set: a
         row edited mid-page keeps the vector its editing writer stored,
-        so `reindex` may walk more rows than it updates.
+        so a rebuild may walk more rows than it updates.
         """
-        assert self.value_column is not None
-        kc = self._table.c[self.key]
-        tc = self._table.c[self.value_column]
+        kc = self.sa_table.c[self.key]
+        tc = self.sa_table.c[self.text_column]
         await conn.execute(
-            sa.update(self._table)
+            sa.update(self.sa_table)
             .where(kc == sa.bindparam("k"), tc == sa.bindparam("t"))
             .values({self.vector_column: sa.bindparam("v")}),
             [
-                {
-                    "k": row[self.key],
-                    "t": row[self.value_column],
-                    "v": row[self.vector_column],
-                }
-                for row in rows
+                {"k": row[self.key], "t": row[self.text_column], "v": vector}
+                for row, vector in zip(prepared.rows, prepared.vectors, strict=True)
             ],
         )
 
@@ -407,10 +395,10 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         A generated `TSVECTOR` column of another expression, such as of other configurations,
         is created again, which PostgreSQL fills from the text.
         """
-        if has_sparse(self.index_type):
+        if has_sparse(self.index):
             await conn.run_sync(self._fit_tsvector)
 
-        if not has_dense(self.index_type):
+        if not has_dense(self.index):
             return True
 
         complete = await conn.run_sync(self._fit_vector, fingerprint)
@@ -424,50 +412,31 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
 
     @override
     def _unindexed(self) -> sa.ColumnElement[bool]:
-        return self._table.c[self.vector_column].is_(None)
+        return self.sa_table.c[self.vector_column].is_(None)
 
     @override
     async def _complete_index(self, conn: AsyncConnection) -> None:
         """Restore `NOT NULL` and build the indexes once over the filled column."""
         name = conn.dialect.identifier_preparer.format_column(
-            self._table.c[self.vector_column]
+            self.sa_table.c[self.vector_column]
         )
         await conn.run_sync(self._alter, f"ALTER COLUMN {name} SET NOT NULL")
 
         for index in self._system_indexes(self.vector_column):
             await conn.run_sync(index.create, checkfirst=True)
 
-    def _alteration(self, dialect: sa.Dialect, change: str) -> str:
-        return f"ALTER TABLE {dialect.identifier_preparer.format_table(self._table)} {change}"
+    def _alter(self, conn: sa.Connection, *changes: str) -> None:
+        """Run each change as an `ALTER TABLE` statement of the table."""
+        table = conn.dialect.identifier_preparer.format_table(self.sa_table)
 
-    def _alter(self, conn: sa.Connection, change: str) -> None:
-        conn.execute(sa.text(self._alteration(conn.dialect, change)))
+        for change in changes:
+            conn.execute(sa.text(f"ALTER TABLE {table} {change}"))
 
     def _replace_column(self, conn: sa.Connection, column: sa.Column[Any]) -> None:
         """Drop a column with its indexes and add it as declared, empty or generated."""
-        for statement in self._replacement(column, conn.dialect):
-            conn.execute(sa.text(statement))
-
-    def _replacement(
-        self, column: sa.Column[Any], dialect: sa.Dialect
-    ) -> tuple[str, str]:
-        """The statements that drop a column of the table and add it again, see `_replace_column`."""
-        dropped = dialect.identifier_preparer.format_column(column)
-        added = sa.schema.CreateColumn(column).compile(dialect=dialect)
-
-        return (
-            self._alteration(dialect, f"DROP COLUMN {dropped}"),
-            self._alteration(dialect, f"ADD COLUMN {added}"),
-        )
-
-    def _recast(self, column: sa.Column[Any], dialect: sa.Dialect) -> str:
-        """The statement that casts the vectors of a column to its declared type in place, see `_fit_vector`."""
-        name = dialect.identifier_preparer.format_column(column)
-        declared = column.type.compile(dialect=dialect)
-
-        return self._alteration(
-            dialect, f"ALTER COLUMN {name} TYPE {declared} USING {name}::{declared}"
-        )
+        dropped = conn.dialect.identifier_preparer.format_column(column)
+        added = sa.schema.CreateColumn(column).compile(dialect=conn.dialect)
+        self._alter(conn, f"DROP COLUMN {dropped}", f"ADD COLUMN {added}")
 
     def _fit_vector(self, conn: sa.Connection, fingerprint: str) -> bool:
         """Fit the vector column to its declared type, returning whether it holds the vectors of the fingerprint for every row.
@@ -477,17 +446,17 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         so a nullable one of the fingerprint is a rebuild in progress.
         Unless it is complete, its indexes are dropped, so `_complete_index` builds them once over the filled column.
         """
-        declared = self._table.c[self.vector_column]
+        declared = self.sa_table.c[self.vector_column]
         live = {
             column["name"]: column
             for column in sa.inspect(conn).get_columns(
-                self._table.name, schema=self._table.schema
+                self.sa_table.name, schema=self.sa_table.schema
             )
         }.get(declared.name)
 
         if live is None:
             raise Refused(
-                f"Table {self._table.fullname!r} has no vector column {declared.name!r}. "
+                f"Table {self.sa_table.fullname!r} has no vector column {declared.name!r}. "
                 "Use the existing column name or migrate the table."
             )
 
@@ -505,7 +474,11 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                     index.drop(conn, checkfirst=True)
 
             if not same_type:
-                conn.execute(sa.text(self._recast(declared, conn.dialect)))
+                name = conn.dialect.identifier_preparer.format_column(declared)
+                cast = declared.type.compile(dialect=conn.dialect)
+                self._alter(
+                    conn, f"ALTER COLUMN {name} TYPE {cast} USING {name}::{cast}"
+                )
 
             return not live["nullable"]
 
@@ -521,14 +494,13 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
         The declared expression is created on a temporary table that the transaction drops,
         so PostgreSQL deparses both alike and they compare as equal strings.
         """
-        assert self.value_column is not None
-        declared = self._table.c[self.tsvector_column]
+        declared = self.sa_table.c[self.tsvector_column]
         computed = declared.computed
         assert computed is not None
         probe = sa.Table(
             "_cbrkit_tsvector_probe",
             sa.MetaData(),
-            sa.Column(self.value_column, self._table.c[self.value_column].type),
+            sa.Column(self.text_column, self.sa_table.c[self.text_column].type),
             sa.Column(
                 declared.name,
                 declared.type,
@@ -546,7 +518,7 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
                 {"table": table, "column": declared.name},
             ).scalar_one_or_none()
             for table in (
-                preparer.format_table(self._table),
+                preparer.format_table(self.sa_table),
                 preparer.format_table(probe),
             )
         )
@@ -579,7 +551,9 @@ class Pgvector[K: Hashable, V = Mapping[str, Any]](SQLAlchemy[K, V]):
             nullable=column.nullable if nullable is None else nullable,
             comment=column.comment if comment is None else comment,
         )
-        _ = sa.Table(self._table.name, sa.MetaData(), copy, schema=self._table.schema)
+        _ = sa.Table(
+            self.sa_table.name, sa.MetaData(), copy, schema=self.sa_table.schema
+        )
 
         return copy
 
@@ -603,23 +577,21 @@ class PgvectorRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, Pgvector[K, An
     @override
     def _dense_stmt(self, qvec: NumpyArray, k: int | None) -> sa.Select[Any, Any, Any]:
         storage = self.storage
-        assert storage.value_column is not None
         table = storage.sa_table
-        metric = _PG_METRICS[type(storage.metric)]
-        distance = getattr(table.c[storage.vector_column], metric.distance_attr)(
+        _, attr, _ = _PG_METRICS[type(storage.metric)]
+        distance = getattr(table.c[storage.vector_column], attr)(
             np.asarray(qvec).tolist()
         )
 
         return sa.select(
             table.c[storage.key],
-            table.c[storage.value_column],
+            table.c[storage.text_column],
             distance.label("distance"),
         ).order_by(distance)
 
     @override
     def _sparse_stmt(self, query: str) -> sa.Select[Any, Any, Any]:
         storage = self.storage
-        assert storage.value_column is not None
         table = storage.sa_table
         tsv = table.c[storage.tsvector_column]
         tsq = _fts_combine(
@@ -630,7 +602,7 @@ class PgvectorRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, Pgvector[K, An
         return (
             sa.select(
                 table.c[storage.key],
-                table.c[storage.value_column],
+                table.c[storage.text_column],
                 rank.label("score"),
             )
             .where(tsv.op("@@")(tsq))
@@ -640,7 +612,9 @@ class PgvectorRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, Pgvector[K, An
     @property
     @override
     def _dense_score(self) -> Callable[[float], float]:
-        return _PG_METRICS[type(self.storage.metric)].sim_from_distance
+        _, _, score = _PG_METRICS[type(self.storage.metric)]
+
+        return score
 
     @property
     @override

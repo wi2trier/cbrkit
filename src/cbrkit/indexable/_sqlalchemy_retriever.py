@@ -1,54 +1,27 @@
 """Retriever base of the SQLAlchemy storages with a vector index."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from itertools import batched
-from typing import Any, Protocol, override
+from typing import Any, override
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
 from .._util import fuse_rankings
-from ..helpers import bounded_gather
-from ..typing import Casebase, NumpyArray, Results, SimMap
-from ._retriever import (
-    Hybrid,
-    VectorStorageRetriever,
-    _VectorStorage,
-)
+from ..aio import gather
+from ..typing import Casebase, NumpyArray, SimMap
+from ._retriever import Hybrid, Keys, Ranked, VectorStorageRetriever
+from ._sql import SQLStorage
 
 type _Search = tuple[sa.Select[Any, Any, Any], int | None, Callable[[float], float]]
 """A statement of a search with its limit and the similarity of its scores."""
 
 
-def check_vectors(
-    backend: str, value_column: str | None, vector_dim: int | None
-) -> None:
-    """Raises a `ValueError` if a SQLAlchemy storage with a vector index has no text column or an invalid dimension."""
-    if value_column is None:
-        raise ValueError(f"value_column is required for {backend}")
-
-    if vector_dim is not None and vector_dim <= 0:
-        raise ValueError(f"vector_dim must be a positive int (got {vector_dim!r})")
-
-
-class _SQLAlchemyVectorStorage(_VectorStorage, Protocol):
-    """SQLAlchemy storage that a retriever searches."""
-
-    @property
-    def engine(self) -> AsyncEngine: ...
-
-    def _has_table(self, sync_conn: sa.Connection) -> bool: ...
-
-    def _scoped(
-        self, where: sa.ColumnElement[bool] | None = None
-    ) -> sa.ColumnElement[bool]: ...
-
-
 @dataclass(slots=True, frozen=True, kw_only=True)
-class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
+class SQLAlchemyVectorRetriever[K, St: SQLStorage[Any, Any]](
     VectorStorageRetriever[K, St], ABC
 ):
     """Retriever of a SQLAlchemy storage, shared by the pgvector and sqlite-vec backends.
@@ -59,13 +32,12 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
     Args:
         where: SQLAlchemy expression over the table or its model, added to every search
             together with the `scope` of the storage.
-        oversample: Factor of the limit that each ranking of a hybrid search returns before the fusion,
-            and that a filtered dense search of sqlite-vec fetches before the filter.
+        oversample: Factor of the limit that a filtered dense search of sqlite-vec fetches before the filter,
+            besides that of each ranking of a hybrid search, see `VectorStorageRetriever`.
         concurrency: Most statements of one call running at once, each holding a connection of the pool.
     """
 
     where: sa.ColumnElement[bool] | None = None
-    oversample: int = 4
     concurrency: int = 4
 
     @abstractmethod
@@ -90,13 +62,11 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
         """Prepare a connection for the searches it runs. No-op by default."""
         return
 
-    async def _dense_k(self, conn: AsyncConnection) -> int | None:
-        """Candidates of a dense search, the limit by default."""
-        return self.limit
-
-    async def _hybrid_k(self, conn: AsyncConnection) -> int | None:
-        """Candidates of each ranking of a hybrid search, the oversampled limit by default."""
-        return self.limit * self.oversample if self.limit is not None else None
+    async def _candidates(
+        self, conn: AsyncConnection, limit: int | None, restricted: bool
+    ) -> int | None:
+        """Nearest rows that a dense statement preselects for a `limit`, `restricted` to keys that it filters afterwards, the limit by default."""
+        return limit
 
     async def _collect_rows(
         self,
@@ -105,8 +75,13 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
         limit: int | None,
         score_fn: Callable[[float], float],
     ) -> tuple[Casebase[K, str], SimMap[K, float]]:
-        """Run `stmt` with the filter and `limit` and fold its `(key, value, score)` rows into a result pair, whose consumers rank by score rather than row order."""
-        stmt = stmt.where(self.storage._scoped(self.where))
+        """Run `stmt` with the filter and `limit` and fold its `(key, value, score)` rows into a result pair, whose consumers rank by score rather than row order.
+
+        Rows of equal score come in the order of their keys.
+        """
+        stmt = stmt.where(self.storage.scoped(self.where)).order_by(
+            stmt.selected_columns[0]
+        )
 
         if limit is not None:
             stmt = stmt.limit(limit)
@@ -122,8 +97,8 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
 
     async def _run(
         self, plan: Callable[[AsyncConnection], Awaitable[Sequence[_Search]]]
-    ) -> list[tuple[Casebase[K, str], SimMap[K, float]]] | None:
-        """Run the searches that `plan` builds, None without a table.
+    ) -> Ranked[K]:
+        """Run the searches that `plan` builds.
 
         A single search, or every search of a pool with a single connection such as one of an in-memory SQLite database,
         runs on the connection that planned it, while several run `concurrency` at a time on connections of their own.
@@ -131,9 +106,6 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
         engine = self.storage.engine
 
         async with engine.connect() as conn:
-            if not await conn.run_sync(self.storage._has_table):
-                return None
-
             searches = await plan(conn)
 
             if len(searches) <= 1 or isinstance(
@@ -151,72 +123,83 @@ class SQLAlchemyVectorRetriever[K, St: _SQLAlchemyVectorStorage](
 
                 return await self._collect_rows(conn, *search)
 
-        return await bounded_gather(searches, collect, limit=self.concurrency)
+        return await gather(collect, searches, limit=self.concurrency)
 
-    async def _searches(
+    def _within(
+        self, stmt: sa.Select[Any, Any, Any], keys: Collection[Any] | None
+    ) -> sa.Select[Any, Any, Any]:
+        """The statement restricted to `keys`, unrestricted if None."""
+        return stmt if keys is None else stmt.where(self.storage.in_keys(keys))
+
+    def _dense(
         self,
-        queries: Sequence[str],
-        plan: Callable[[AsyncConnection], Awaitable[Sequence[_Search]]],
-    ) -> Results[K, str]:
-        """The results of `_run`, one empty pair per query without a table."""
-        results = await self._run(plan)
+        qvec: NumpyArray,
+        keys: Collection[Any] | None,
+        limit: int | None,
+        k: int | None,
+    ) -> _Search:
+        return (
+            self._within(self._dense_stmt(qvec, k), keys),
+            limit,
+            self._dense_score,
+        )
 
-        return results if results is not None else [({}, {}) for _ in queries]
+    def _sparse(
+        self, query: str, keys: Collection[Any] | None, limit: int | None
+    ) -> _Search:
+        return self._within(self._sparse_stmt(query), keys), limit, self._sparse_score
 
     @override
-    async def _search_dense(self, queries: Sequence[str]) -> Results[K, str]:
+    async def _search_dense(self, queries: Sequence[str], keys: Keys[K]) -> Ranked[K]:
         query_vecs = await self._embed(queries)
 
         async def plan(conn: AsyncConnection) -> list[_Search]:
-            k = await self._dense_k(conn)
+            k = await self._candidates(
+                conn, self.limit, any(key is not None for key in keys)
+            )
 
             return [
-                (self._dense_stmt(qvec, k), self.limit, self._dense_score)
-                for qvec in query_vecs
+                self._dense(qvec, scope, self.limit, k)
+                for qvec, scope in zip(query_vecs, keys, strict=True)
             ]
 
-        return await self._searches(queries, plan)
+        return await self._run(plan)
 
     @override
-    async def _search_sparse(self, queries: Sequence[str]) -> Results[K, str]:
+    async def _search_sparse(self, queries: Sequence[str], keys: Keys[K]) -> Ranked[K]:
         async def plan(_conn: AsyncConnection) -> list[_Search]:
             return [
-                (self._sparse_stmt(query), self.limit, self._sparse_score)
-                for query in queries
+                self._sparse(query, scope, self.limit)
+                for query, scope in zip(queries, keys, strict=True)
             ]
 
-        return await self._searches(queries, plan)
+        return await self._run(plan)
 
     @override
     async def _search_hybrid(
-        self, queries: Sequence[str], search: Hybrid
-    ) -> Results[K, str]:
+        self, queries: Sequence[str], keys: Keys[K], search: Hybrid
+    ) -> Ranked[K]:
         query_vecs = await self._embed(queries)
+        limit = self._wide_limit
 
         async def plan(conn: AsyncConnection) -> list[_Search]:
-            k = await self._hybrid_k(conn)
+            k = await self._candidates(
+                conn, limit, any(key is not None for key in keys)
+            )
 
             return [
                 stmt
-                for query, qvec in zip(queries, query_vecs, strict=True)
+                for query, qvec, scope in zip(queries, query_vecs, keys, strict=True)
                 for stmt in (
-                    (self._dense_stmt(qvec, k), k, self._dense_score),
-                    (self._sparse_stmt(query), k, self._sparse_score),
+                    self._dense(qvec, scope, limit, k),
+                    self._sparse(query, scope, limit),
                 )
             ]
 
-        results = await self._run(plan)
-
-        if results is None:
-            return [({}, {}) for _ in queries]
-
         return [
             fuse_rankings(rankings, search.weights, search.k, self.limit)
-            for rankings in batched(results, 2, strict=True)
+            for rankings in batched(await self._run(plan), 2, strict=True)
         ]
 
 
-__all__ = [
-    "SQLAlchemyVectorRetriever",
-    "check_vectors",
-]
+__all__ = ["SQLAlchemyVectorRetriever"]

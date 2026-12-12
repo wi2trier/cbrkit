@@ -44,7 +44,7 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 - `cbrkit.reuse`, `cbrkit.revise`: Adapting and scoring retrieved cases, assessing and repairing solutions.
 - `cbrkit.retain`, `cbrkit.maintain`: Storing accepted solutions and maintaining the whole case base, planned as typed `Changes` with reasons that `cbrkit.model.apply` and `cbrkit.model.replan` write to a storage.
 - `cbrkit.cycle`: Runs any sequence of retrievers, reusers, and revisers on one async engine.
-- `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, LanceDB, pgvector, SQLite, zvec), the SQL ones with a required `scope` of the rows they reach, which `narrow` restricts further and `Unscoped.TABLE` lifts for an indexer.
+- `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, pgvector, sqlite-vec, zvec), the SQL ones with a required `scope` of the rows they reach, which `narrow` restricts further and `Unscoped.TABLE` lifts for an indexer.
 - `cbrkit.spec`: Declarative, serializable specifications of the measure and the phases of a case base, inferred by heuristics and refined by a language model.
 - `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP.
 - `cbrkit.eval`: Retrieval metrics such as precision, recall, and nDCG as typed objects.
@@ -69,7 +69,7 @@ The core needs no extra, the optional dependencies are grouped as follows (`all`
 - **Language and embedding models:** `pydantic-ai` (every provider of Pydantic AI), `http` (rerank endpoints)
 - **Text and embeddings:** `bm25`, `transformers` (Sentence Transformers with PyTorch)
 - **Graphs:** `bpmn` (BPMN 2.0 documents), `graphs` (NetworkX and rustworkx), `graphviz`
-- **Data:** `fastexcel` (xlsx), `sql` (SQLAlchemy), `lancedb`, `pgvector`, `sqlite-vec`, `zvec`
+- **Data:** `fastexcel` (xlsx), `sql` (SQLAlchemy), `pgvector`, `sqlite-vec`, `zvec`
 
 Names that need an extra, such as `cbrkit.sim.embed.SentenceTransformers`, are imported on first access, so `import cbrkit` stays fast, and a missing extra raises an `AttributeError` that names it when the name is read from its module (`cbrkit.sim.embed.SentenceTransformers`), while a `from` import raises the plain `ImportError`.
 
