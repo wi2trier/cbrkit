@@ -1,12 +1,12 @@
 """The column paths of the measures, the aggregator and AttributeValue equal their scalar reference."""
 
-import json
 import random
 from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
 import pytest
+from pydantic_core import from_json
 
 import cbrkit
 from cbrkit.sim import pooling
@@ -154,12 +154,12 @@ def test_numeric_columns_validate_like_scalars() -> None:
 
     assert sim.columns([big], [big + 1]).tolist() == [sim(big, big + 1)] == [0.9]
 
-    for bad in (*json.loads('[["1"], [null]]'), np.array([1.5j]).tolist()):
+    for bad in (*from_json('[["1"], [null]]'), np.array([1.5j]).tolist()):
         with pytest.raises(TypeError):
             sim.columns(bad, [1])
 
     with pytest.raises(TypeError):
         cbrkit.sim.dates.DateLinear(max_distance=timedelta(days=1)).columns(
-            json.loads("[null]"),
+            from_json("[null]"),
             [date(2024, 1, 1)],
         )

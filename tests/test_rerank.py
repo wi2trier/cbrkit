@@ -1,13 +1,13 @@
 """Tests for the reranking of retrieved cases by rerank models."""
 
 import asyncio
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pytest
+from pydantic_core import from_json
 
 import cbrkit
 from cbrkit.retrieve.rerank import Rerank
@@ -156,7 +156,7 @@ def test_http_reranker_parses_results() -> None:
     ((_, scores),) = results
     assert scores == {"b": 0.9, "c": 0.5}
     assert requests[0].url == "https://reranker.test/v1/rerank"
-    body = json.loads(requests[0].content)
+    body = from_json(requests[0].content)
     assert body == {
         "model": "rerank-x",
         "query": "query",
@@ -176,7 +176,7 @@ def test_http_reranker_sends_its_instruction_and_extra_body() -> None:
         extra_body={"truncate_prompt_tokens": -1},
     )
 
-    body = json.loads(requests[0].content)
+    body = from_json(requests[0].content)
     assert body["instruction"] == "Find answers"
     assert body["truncate_prompt_tokens"] == -1
 

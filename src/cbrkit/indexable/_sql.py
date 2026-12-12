@@ -23,6 +23,8 @@ from uuid import UUID
 
 import anyio
 import sqlalchemy as sa
+from pydantic import JsonValue
+from pydantic_core import from_json, to_json
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import Mapper
@@ -45,6 +47,25 @@ class Unscoped(Enum):
     """
 
     TABLE = "table"
+
+
+def fingerprint_text(fingerprint: JsonValue) -> str:
+    """The text a storage records for `fingerprint`."""
+    return to_json(fingerprint).decode()
+
+
+def fingerprint_matches(stored: str | None, fingerprint: JsonValue) -> bool:
+    """Whether the recorded text parses to the value of `fingerprint`, so its formatting and key order do not matter.
+
+    Missing or unparseable text is another fingerprint.
+    """
+    if stored is None:
+        return False
+
+    try:
+        return from_json(stored) == from_json(fingerprint_text(fingerprint))
+    except ValueError:
+        return False
 
 
 type StorageScope = sa.ColumnElement[bool] | Unscoped
@@ -464,10 +485,11 @@ class SQLStorage[K: Hashable, V = str](ABC):
         """Predicates matching `keys`, split where the dialect caps the bind parameters of a statement."""
 
     @abstractmethod
-    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: JsonValue) -> bool:
         """Fit the index to its declaration and return whether it is complete for `fingerprint`.
 
-        If not, it empties an index of another fingerprint and records `fingerprint` as incomplete.
+        If not, it empties an index of another fingerprint and records `fingerprint_text(fingerprint)` as incomplete.
+        Fingerprints compare with `fingerprint_matches`.
         """
 
     @abstractmethod
@@ -790,7 +812,9 @@ class SQLStorage[K: Hashable, V = str](ABC):
         if self.is_scoped:
             raise Refused("Only an unscoped storage rebuilds every row of the table")
 
-    async def reconcile(self, fingerprint: str, /, batch_size: int = 1000) -> bool:
+    async def reconcile(
+        self, fingerprint: JsonValue, /, batch_size: int = 1000
+    ) -> bool:
         """Fit the index to its declaration and rebuild it if what made it changed, resuming an interrupted rebuild.
 
         A changed fingerprint empties the index and is recorded as incomplete until every row is indexed again,
@@ -799,8 +823,9 @@ class SQLStorage[K: Hashable, V = str](ABC):
         Until it returns, a search mixes the old index with the new one, such as vectors of two models whose distances are meaningless.
 
         Args:
-            fingerprint: What determines the index, such as the embedding model and its document prefix,
+            fingerprint: What determines the index as a JSON value, such as a mapping of the embedding model and its document prefix,
                 with a version that the host raises when the code that computes the embeddings changes.
+                It is recorded as JSON text and compared by value, so formatting and key order of the recorded text do not matter.
             batch_size: Rows read and indexed per page of the rebuild.
 
         Returns:

@@ -18,6 +18,7 @@ import numpy as np
 import sqlalchemy as sa
 import sqlite_vec as sqlite_vec_ext
 from aiosqlite import Connection as AiosqliteConnection
+from pydantic import JsonValue
 from sqlalchemy import event
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import AdaptedConnection
@@ -28,7 +29,13 @@ from ..helpers import dist2sim
 from ..sim.embed.metrics import Cosine, Euclidean, Manhattan
 from ..typing import FilePath, NumpyArray
 from ._retriever import has_dense, has_sparse
-from ._sql import Prepared, SQLStorage, build_table
+from ._sql import (
+    Prepared,
+    SQLStorage,
+    build_table,
+    fingerprint_matches,
+    fingerprint_text,
+)
 from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
 type SQLiteVecMetric = Cosine | Euclidean | Manhattan
@@ -439,7 +446,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         await conn.execute(stmt, params)
 
     @override
-    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: JsonValue) -> bool:
         """Fit the shadows to their declaration and return whether they are complete for `fingerprint`.
 
         A missing shadow or one with a different definition is created empty, invalidating the recorded fingerprint.
@@ -452,7 +459,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             )
         ).first()
 
-        if recorded is not None and recorded[0] == fingerprint:
+        if recorded is not None and fingerprint_matches(recorded[0], fingerprint):
             return bool(recorded[1])
 
         if has_dense(self.index):
@@ -464,7 +471,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         await conn.execute(sa.text(f"DELETE FROM {_q(table)}"))
         await conn.execute(
             sa.text(f"INSERT INTO {_q(table)} VALUES (:fingerprint, 0)"),
-            {"fingerprint": fingerprint},
+            {"fingerprint": fingerprint_text(fingerprint)},
         )
 
         return False

@@ -1,7 +1,6 @@
 """Every built-in kind round-trips through a sidecar file read in a fresh process."""
 
 import dataclasses
-import json
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from typing import Annotated, Any
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
+from pydantic_core import from_json, to_json
 
 import cbrkit
 from cbrkit import spec
@@ -116,7 +116,7 @@ def test_every_builtin_kind_round_trips_in_a_fresh_process(tmp_path):
 
     for index, config in enumerate(configs):
         path = tmp_path / f"{index}.cbrkit.json"
-        path.write_text(json.dumps(config))
+        path.write_bytes(to_json(config))
         paths.append(str(path))
 
     output = subprocess.run(
@@ -125,7 +125,7 @@ def test_every_builtin_kind_round_trips_in_a_fresh_process(tmp_path):
     dumped = output.split("\0")[:-1]
 
     assert dumped == [spec.dumps(spec.read(path)) for path in paths]
-    assert [json.loads(text)["measure"]["kind"] for text in dumped] == [
+    assert [from_json(text)["measure"]["kind"] for text in dumped] == [
         config["measure"]["kind"] for config in configs
     ]
 

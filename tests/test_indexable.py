@@ -254,6 +254,32 @@ async def test_sql_writes_prepared_rows_in_the_transaction_of_the_caller(
     assert await storage.get_index() == {"a": "alpha"}
 
 
+async def test_sqlite_vec_reconcile_compares_fingerprints_by_value(
+    tmp_path: Path, make_engine: MakeEngine, make_storage: MakeStorage
+) -> None:
+    """A recorded fingerprint of other formatting or key order is the same, unparseable text another."""
+    engine = make_engine(tmp_path / "cases.db")
+    storage = make_storage(engine, **_hybrid())
+    await storage.create()
+    await put_index(storage, CASES)
+    assert await storage.reconcile({"model": "m", "prefix": "p"})
+
+    async def record(text: str) -> None:
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa.text(
+                    f'UPDATE "{storage.fingerprint_table_name}" SET fingerprint = :f'
+                ),
+                {"f": text},
+            )
+
+    await record('{ "prefix" : "p",\n "model": "m" }')
+    assert not await storage.reconcile({"model": "m", "prefix": "p"})
+
+    await record("not json")
+    assert await storage.reconcile({"model": "m", "prefix": "p"})
+
+
 async def test_sqlite_vec_reconcile_resumes(
     tmp_path: Path, make_engine: MakeEngine, make_storage: MakeStorage
 ) -> None:

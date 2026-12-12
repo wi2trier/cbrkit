@@ -1,7 +1,7 @@
-import json
 from typing import get_args
 
 import pytest
+from pydantic_core import from_json
 
 import cbrkit
 
@@ -76,5 +76,5 @@ def test_cases_that_collide_as_text_are_refused() -> None:
 def test_qrels_refuse_an_unknown_round_mode_upfront() -> None:
     with pytest.raises(ValueError, match="rounding mode"):
         cbrkit.eval.similarities_to_qrels(
-            {"q": {}}, max_qrel=2, round_mode=json.loads('"up"')
+            {"q": {}}, max_qrel=2, round_mode=from_json('"up"')
         )

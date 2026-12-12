@@ -1,4 +1,3 @@
-import json
 import pickle
 from dataclasses import replace
 
@@ -204,7 +203,7 @@ def test_malformed_documents_are_refused_and_graphs_are_plain_json() -> None:
 
     graph = process("<timerEventDefinition />", "checker", "ok")
 
-    assert json.dumps(cbrkit.model.graph.to_dict(graph))
+    assert pydantic_core.to_json(cbrkit.model.graph.to_dict(graph))
 
 
 def test_build_rejects_duplicate_keys() -> None:

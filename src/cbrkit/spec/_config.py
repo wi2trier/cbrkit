@@ -5,7 +5,6 @@ serialized by their fields and the `kind` of their family,
 so this module only adds what the sidecar needs beyond them.
 """
 
-import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +20,7 @@ from pydantic import (
 )
 
 from .._phase import Ranking
+from .._shared.canonical import canonical_json
 from .._shared.files import atomic_write
 from .._shared.models import refuse_python_only
 from ..io import Source, companion
@@ -205,15 +205,7 @@ def _remeasured[T](section: T, old: Measure[Any, Any], new: Measure[Any, Any]) -
 
 def dumps(config: Config) -> str:
     """Serializes a configuration deterministically with sorted keys."""
-    return (
-        json.dumps(
-            config.model_dump(mode="json"),
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
+    return canonical_json(config.model_dump(mode="json"), indent=2).decode() + "\n"
 
 
 def read(path: FilePath, model: type[Config] = Config) -> Config:

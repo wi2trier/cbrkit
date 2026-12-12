@@ -1,16 +1,15 @@
 import hashlib
-import json
 import math
 import re
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, timedelta
-from functools import partial
 from typing import Any, Literal, TypedDict
 
 from pydantic import Field
 from pydantic_core import to_jsonable_python
 
+from .._shared.canonical import canonical_json
 from ..model.graph import Graph as GraphValue
 from ..schema import Model
 from ..sim.dates import seconds
@@ -104,18 +103,9 @@ def _kind(value: Any) -> ValueType:
             return "mixed"
 
 
-_DEFAULT = partial(to_jsonable_python, fallback=str)
-
-
 def _key(value: Any) -> bytes:
     """A canonical JSON text of a value."""
-    return json.dumps(
-        value,
-        default=_DEFAULT,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode()
+    return canonical_json(to_jsonable_python(value, fallback=str))
 
 
 def _range(values: list[float]) -> tuple[float, float]:

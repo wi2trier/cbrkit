@@ -1,6 +1,5 @@
 """Core embedding combinators: build, cache, concat."""
 
-import json
 import operator
 import sqlite3
 import threading
@@ -27,6 +26,7 @@ from typing import (
 
 import anyio.to_thread
 import numpy as np
+from pydantic_core import to_json
 
 from ...aio import gather, run_sync
 from ...helpers import BatchFunc, batchify
@@ -308,7 +308,7 @@ class SQLiteStore(_Embeddings[NumpyArray]):
             rows = con.execute(
                 f"SELECT text, vector FROM {_quote(self.table)}"
                 " WHERE model = ? AND text IN (SELECT value FROM json_each(?))",
-                (self.model, json.dumps(list(texts))),
+                (self.model, to_json(list(texts)).decode()),
             ).fetchall()
 
         return {text: np.frombuffer(vector, dtype=np.float64) for text, vector in rows}

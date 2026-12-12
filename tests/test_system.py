@@ -3,7 +3,6 @@
 import asyncio
 import io
 import itertools
-import json
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +14,7 @@ import numpy as np
 import polars as pl
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from pydantic_core import to_json
 
 import cbrkit
 from cbrkit import spec
@@ -390,7 +390,7 @@ def test_revise_needs_its_own_measure():
 
 def test_load_bounds_and_caches_the_case_base():
     texts = [" ".join([word] * 12) for word in ("red", "green", "blue")]
-    files = {"cars.json": json.dumps([{"text": text} for text in texts]).encode()}
+    files = {"cars.json": to_json([{"text": text} for text in texts])}
     embedded: list[str] = []
 
     async def embed(batch: Sequence[str]):

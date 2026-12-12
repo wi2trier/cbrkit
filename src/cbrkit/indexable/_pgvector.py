@@ -10,6 +10,7 @@ import numpy as np
 import sqlalchemy as sa
 from pgvector.sqlalchemy import HALFVEC
 from pgvector.sqlalchemy import Vector as PGVECTOR
+from pydantic import JsonValue
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -21,7 +22,7 @@ from ..sim.embed.metrics import Cosine, Dot, Euclidean
 from ..typing import Casebase, NumpyArray
 from ._common import VectorMetric
 from ._retriever import has_dense, has_sparse
-from ._sql import Prepared, SQLStorage
+from ._sql import Prepared, SQLStorage, fingerprint_matches, fingerprint_text
 from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
 # vector_type -> (HNSW opclass prefix, SQLAlchemy column type).  Both
@@ -389,7 +390,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
         )
 
     @override
-    async def _fit_index(self, conn: AsyncConnection, fingerprint: str) -> bool:
+    async def _fit_index(self, conn: AsyncConnection, fingerprint: JsonValue) -> bool:
         """Fit the index columns to their declaration, see `_fit_vector`.
 
         A generated `TSVECTOR` column of another expression, such as of other configurations,
@@ -438,7 +439,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
         added = sa.schema.CreateColumn(column).compile(dialect=conn.dialect)
         self._alter(conn, f"DROP COLUMN {dropped}", f"ADD COLUMN {added}")
 
-    def _fit_vector(self, conn: sa.Connection, fingerprint: str) -> bool:
+    def _fit_vector(self, conn: sa.Connection, fingerprint: JsonValue) -> bool:
         """Fit the vector column to its declared type, returning whether it holds the vectors of the fingerprint for every row.
 
         One of the fingerprint keeps its vectors, cast in place if only its precision differs,
@@ -464,7 +465,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
             conn.dialect
         )
 
-        if live.get("comment") == fingerprint and (
+        if fingerprint_matches(live.get("comment"), fingerprint) and (
             same_type or _recastable(live["type"], declared.type)
         ):
             # Also those `create` built over a rebuild in progress, which the
@@ -482,7 +483,9 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
 
             return not live["nullable"]
 
-        column = self._detached_column(declared, nullable=True, comment=fingerprint)
+        column = self._detached_column(
+            declared, nullable=True, comment=fingerprint_text(fingerprint)
+        )
         self._replace_column(conn, column)
         conn.execute(sa.schema.SetColumnComment(column))
 

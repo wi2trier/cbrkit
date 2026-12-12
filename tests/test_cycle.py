@@ -1,11 +1,11 @@
 """Integration tests for cbrkit pipelines and CBR cycles."""
 
 import asyncio
-import json
 from dataclasses import dataclass, replace
 
 import pytest
 from pydantic import TypeAdapter
+from pydantic_core import from_json
 
 import cbrkit
 
@@ -333,7 +333,7 @@ def test_cycle_refuses_what_it_cannot_run() -> None:
     retriever = cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality())
 
     with pytest.raises(TypeError, match="not a function"):
-        cbrkit.cycle.run_query_sync({"a": 1}, 1, json.loads('"retain"'))
+        cbrkit.cycle.run_query_sync({"a": 1}, 1, from_json('"retain"'))
 
     async def inside() -> None:
         with pytest.raises(RuntimeError, match="Already running"):
@@ -386,6 +386,6 @@ def test_run_refuses_a_non_function_before_any_function_runs():
         return []
 
     with pytest.raises(TypeError, match="not a function"):
-        cbrkit.cycle.run_query_sync({0: "a"}, "a", retriever, json.loads('"retain"'))
+        cbrkit.cycle.run_query_sync({0: "a"}, "a", retriever, from_json('"retain"'))
 
     assert calls == []

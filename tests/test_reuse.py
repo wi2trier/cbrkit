@@ -1,4 +1,3 @@
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -7,6 +6,7 @@ from typing import Any
 import anyio
 import pytest
 from pydantic import JsonValue, TypeAdapter
+from pydantic_core import from_json
 
 import cbrkit
 
@@ -250,7 +250,7 @@ def test_adaptations_validate_at_construction() -> None:
         )
 
     with pytest.raises(ValueError):
-        cbrkit.adapt.generic.Null(**json.loads('{"target": "x"}'))
+        cbrkit.adapt.generic.Null(**from_json('{"target": "x"}'))
 
     regex = cbrkit.adapt.strings.RegexAdaptation(
         case_pattern="a", query_pattern="b", replacement="c"
