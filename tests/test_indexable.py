@@ -226,7 +226,11 @@ async def test_vector_storage_embeds_outside_transactions(
     await put_index(storage, {"a": "alpha"})
     await storage.patch_index(Patch(upsert={"b": "beta"}, expected=None))
     # Replaces the row matching the filter ("b"), leaving "a" untouched.
-    await storage.replace_where(storage.sa_table.c.text == "beta", {"c": "gamma"})
+    replaced = await storage.replace_where(
+        storage.sa_table.c.text == "beta", {"c": "gamma"}
+    )
+
+    assert replaced == ["b"]
     await storage.patch_index(Patch(upsert={"d": "delta"}, delete=["a"], expected=None))
     assert await storage.get_index() == {"c": "gamma", "d": "delta"}
     assert held_while_populating == [0, 0, 0, 0]
@@ -711,6 +715,25 @@ async def test_sql_scope_restricts_reads_and_writes(
 
     with pytest.raises(Refused):
         await alice.reconcile("fingerprint")
+
+
+async def test_sqlite_open_rolls_back_first_savepoint(tmp_path: Path) -> None:
+    async with SQLiteVec[str, str].open(
+        tmp_path / "cases.db",
+        key_type=str,
+        value_column="text",
+        index=Sparse(),
+        scope=Unscoped.TABLE,
+    ) as storage:
+        async with storage.engine.begin() as conn:
+            await storage.put_index(CASES, conn=conn)
+            await storage.put_index({"d": "green"}, conn=conn)
+
+            assert await storage.get_index(conn=conn) == {"d": "green"}
+
+            await conn.rollback()
+
+        assert await storage.get_index() == {}
 
 
 async def test_sql_refused_write_leaves_the_transaction_of_the_caller(

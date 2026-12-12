@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from itertools import batched
 from operator import neg
-from typing import Any, Literal, Self, override
+from typing import Any, ClassVar, Literal, Self, override
 
 import numpy as np
 import sqlalchemy as sa
@@ -199,6 +199,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
     vector_type: Literal["float32", "int8"] = "float32"
     metric: SQLiteVecMetric = field(default_factory=Cosine)
     fts_tokenizer: str | None = None
+    _serialize_writes: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         if has_dense(self.index) and self.vector_dim is None:
@@ -233,7 +234,9 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             key_type: The type of the keys.
             **config: The other fields of the storage.
         """
-        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{path}", connect_args={"autocommit": False}
+        )
         enable_sqlite_vec(engine)
 
         try:
@@ -398,8 +401,11 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
 
     @override
     async def _lock_writers(self, conn: AsyncConnection) -> None:
-        """Takes the write lock of the database with a statement that deletes nothing."""
-        await conn.execute(sa.delete(self.sa_table).where(sa.false()))
+        """Take the SQLite write lock before any read, including virtual table reads by triggers."""
+        # The fingerprint table has no triggers, so preparing this statement needs no read lock.
+        await conn.execute(
+            sa.text(f"DELETE FROM {_q(self.fingerprint_table_name)} WHERE FALSE")
+        )
 
     @override
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:

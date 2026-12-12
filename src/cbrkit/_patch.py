@@ -15,13 +15,13 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 import anyio
 
 from ._shared.frozendict import frozendict
 from .errors import Conflict, Refused
-from .typing import Casebase, Patch
+from .typing import Casebase, Patch, Storage
 
 __all__ = [
     "BACKOFF",
@@ -321,26 +321,10 @@ async def retry_conflicts[T](attempt: Callable[[], Awaitable[T]]) -> T:
     return await attempt()
 
 
-class _Replaceable[K, V, **P](Protocol):
-    """A storage whose `patch_index` takes the keyword arguments `P` of the storage besides the patch, such as the `conn` of a SQL storage."""
-
-    async def get_index(self) -> Casebase[K, V]: ...
-
-    async def patch_index(
-        self, patch: Patch[K, V], /, *args: P.args, **kwargs: P.kwargs
-    ) -> Sequence[K]: ...
-
-
-async def put_index[K, V, **P](
-    storage: _Replaceable[K, V, P],
-    data: Casebase[K, V],
-    /,
-    *args: P.args,
-    **kwargs: P.kwargs,
-) -> None:
+async def put_index[K, V](storage: Storage[K, V], data: Casebase[K, V], /) -> None:
     """Replaces all cases of a storage with the data, writing only what differs and planning again if the storage changed in between.
 
-    The other arguments go to `patch_index` of the storage, such as the `conn` of a SQL storage that joins the transaction of the host.
+    Use the SQL storage's `put_index` method to join a caller transaction.
 
     Examples:
         >>> import asyncio
@@ -352,8 +336,6 @@ async def put_index[K, V, **P](
     """
 
     async def attempt() -> None:
-        await storage.patch_index(
-            compute_index_diff(await storage.get_index(), data), *args, **kwargs
-        )
+        await storage.patch_index(compute_index_diff(await storage.get_index(), data))
 
     await retry_conflicts(attempt)

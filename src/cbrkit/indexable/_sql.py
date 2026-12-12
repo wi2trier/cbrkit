@@ -12,13 +12,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, replace
 from enum import Enum
 from functools import partial
 from inspect import signature, unwrap
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 from uuid import UUID
 
 import anyio
@@ -29,7 +29,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import Mapper
 
-from .._patch import NewKeys, footprint, plan_patch
+from .._patch import NewKeys, compute_index_diff, footprint, plan_patch, put_index
 from .._shared.aio import shielded, task_group
 from .._shared.keys import new_keys
 from .._shared.models import derive
@@ -225,7 +225,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
     encoded and embedded ahead, so neither that transaction nor a lock of the host waits for the embedder.
     The savepoint needs a driver that begins the transaction of the host itself,
     which for SQLite is `create_async_engine(..., connect_args={"autocommit": False})`.
-    A write embeds the text of its rows with the `embedder` outside the write transaction, see `prepare`,
+    Except for `put_index` in a caller transaction, writes embed rows before the write transaction, see `prepare`,
     and the backend stores the embeddings and keeps its other indices in line with the rows.
     `reconcile` fits the index to its declaration and a fingerprint and rebuilds it,
     through the hooks of the backend: `_fit_index`, `_unindexed`, `_write_index`, and `_complete_index`.
@@ -522,7 +522,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
         return await embed_texts(embedder, [row[self.text_column] for row in rows])
 
     async def prepare(self, data: Casebase[K, V], /) -> Prepared:
-        """Encode and embed `data` outside any transaction.
+        """Encode and embed `data` without opening a transaction.
 
         A write of the result then holds its transaction, and any lock of the caller, only for the write itself.
         Embedding the batch against a GPU or a remote API takes seconds,
@@ -534,21 +534,25 @@ class SQLStorage[K: Hashable, V = str](ABC):
 
         return Prepared(rows, await self._embed(rows))
 
+    _serialize_writes: ClassVar[bool] = False
+
     @asynccontextmanager
     async def _write_transaction(
-        self, conn: AsyncConnection | None = None
+        self, conn: AsyncConnection | None = None, *, lock: bool = False
     ) -> AsyncGenerator[AsyncConnection]:
-        """Open a write transaction, whose rows `prepare` encoded and embedded before.
+        """Open a write transaction, reserving the write before reading when required.
 
         A `conn` joins the transaction of the caller in a savepoint instead of opening one,
         so a write that raises, such as one refused for its scope, leaves that transaction as it was.
         """
-        if conn is None:
-            async with self.engine.begin() as tx:
-                yield tx
-        else:
-            async with conn.begin_nested():
-                yield conn
+        async with (
+            self.engine.connect() if conn is None else nullcontext(conn) as tx,
+            tx.begin() if conn is None else tx.begin_nested(),
+        ):
+            if lock or self._serialize_writes:
+                await self._lock_writers(tx)
+
+            yield tx
 
     async def _upsert(
         self, conn: AsyncConnection, rows: Sequence[dict[str, Any]]
@@ -585,15 +589,21 @@ class SQLStorage[K: Hashable, V = str](ABC):
         """Upsert the rows, which a backend extends with the vectors and the writes of its side structures."""
         await self._upsert(conn, prepared.rows)
 
-    async def _write(self, conn: AsyncConnection, prepared: Prepared) -> None:
-        """Upsert the rows, refusing rows of other scopes and rows that leave the scope.
+    async def _write(
+        self, conn: AsyncConnection, prepared: Prepared, deleted: Collection[K] = ()
+    ) -> None:
+        """Delete and upsert the rows, refusing rows of other scopes and rows that leave the scope.
 
         The upsert updates only the rows in scope, so one outside it stays as it was and the check afterwards refuses it,
         as it refuses a row that the write left outside the scope.
         Raising inside the write transaction rolls it back, so nothing is written.
         """
-        await self._do_upsert(conn, prepared)
-        await self._check_scope(conn, [row[self.key] for row in prepared.rows])
+        if deleted:
+            await conn.execute(self._delete(self.in_keys(deleted)))
+
+        if prepared.rows:
+            await self._do_upsert(conn, prepared)
+            await self._check_scope(conn, [row[self.key] for row in prepared.rows])
 
     # -- scope ----------------------------------------------------------------
 
@@ -671,30 +681,45 @@ class SQLStorage[K: Hashable, V = str](ABC):
 
         return cases
 
-    async def _keys_where(
-        self, conn: AsyncConnection, where: sa.ColumnElement[bool]
-    ) -> list[K]:
-        rows = (
-            await conn.execute(
-                sa.select(self.sa_table.c[self.key]).where(self.scoped(where))
-            )
-        ).all()
-
-        return [k for (k,) in rows]
-
-    async def get_index(self) -> Casebase[K, V]:
-        async with self.engine.connect() as conn:
+    async def get_index(
+        self, *, conn: AsyncConnection | None = None
+    ) -> Casebase[K, V]:
+        """Read all cases, including uncommitted changes on a supplied connection."""
+        if conn is not None:
             return await self._read_all(conn)
+
+        async with self.engine.connect() as tx:
+            return await self._read_all(tx)
 
     async def get_keys(self) -> Collection[K]:
         async with self.engine.connect() as conn:
-            return await self._keys_where(conn, sa.true())
+            keys = sa.select(self.sa_table.c[self.key]).where(self.scoped())
+
+            return (await conn.scalars(keys)).all()
 
     async def get_cases(self, keys: Collection[K], /) -> Casebase[K, V]:
         async with self.engine.connect() as conn:
             return await self._read_in(conn, keys)
 
     # -- mutations ------------------------------------------------------------
+
+    async def put_index(
+        self, data: Casebase[K, V], /, *, conn: AsyncConnection | None = None
+    ) -> None:
+        """Replace all cases, joining the caller transaction if given.
+
+        Reserve the write before reading the caller's snapshot, so SQLite does
+        not need to upgrade a read lock and the snapshot stays current.
+        This holds the lock while the changed rows are embedded.
+        """
+        if conn is None:
+            await put_index(self, data)
+
+            return
+
+        async with self._write_transaction(conn, lock=True) as tx:
+            patch = compute_index_diff(await self._read_all(tx), data)
+            await self._write(tx, await self.prepare(patch.upsert), patch.delete)
 
     async def patch_index(
         self, patch: Patch[K, V], /, *, conn: AsyncConnection | None = None
@@ -717,11 +742,9 @@ class SQLStorage[K: Hashable, V = str](ABC):
         ]
         prepared = Prepared(rows, await self._embed(rows))
         sequential = bool(patch.add) and self.key_type is int
+        lock = patch.expected is not None or bool(patch.insert) or sequential
 
-        async with self._write_transaction(conn) as tx:
-            if patch.expected is not None or patch.insert or sequential:
-                await self._lock_writers(tx)
-
+        async with self._write_transaction(conn, lock=lock) as tx:
             keys = footprint(patch)
             stored = (
                 await self._read_all(tx)
@@ -740,11 +763,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
             for row, key in zip(rows, writes.written, strict=True):
                 row[self.key] = key
 
-            if writes.deleted:
-                await self._delete(tx, self.in_keys(writes.deleted))
-
-            if rows:
-                await self._write(tx, prepared)
+            await self._write(tx, prepared, writes.deleted)
 
         return list(writes.keys)
 
@@ -757,10 +776,15 @@ class SQLStorage[K: Hashable, V = str](ABC):
             self.key_type, [*taken, *([] if last is None else [last])], count
         )
 
-    async def _delete(
-        self, conn: AsyncConnection, where: sa.ColumnElement[bool] | None = None
-    ) -> None:
-        await conn.execute(sa.delete(self.sa_table).where(self.scoped(where)))
+    def _delete(self, where: sa.ColumnElement[bool]) -> sa.Delete:
+        return sa.delete(self.sa_table).where(self.scoped(where))
+
+    async def _delete_returning(
+        self, conn: AsyncConnection, where: sa.ColumnElement[bool]
+    ) -> Sequence[K]:
+        stmt = self._delete(where).returning(self.sa_table.c[self.key])
+
+        return (await conn.scalars(stmt)).all()
 
     async def delete_where(
         self,
@@ -771,12 +795,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
     ) -> Collection[K]:
         """Delete the rows matched by `where`, in the transaction of `conn` if given, and return their keys."""
         async with self._write_transaction(conn) as tx:
-            keys = await self._keys_where(tx, where)
-
-            if keys:
-                await self._delete(tx, where)
-
-        return keys
+            return await self._delete_returning(tx, where)
 
     async def replace_where(
         self,
@@ -795,13 +814,8 @@ class SQLStorage[K: Hashable, V = str](ABC):
         prepared = data if isinstance(data, Prepared) else await self.prepare(data)
 
         async with self._write_transaction(conn) as tx:
-            old_keys = await self._keys_where(tx, where)
-
-            if old_keys:
-                await self._delete(tx, where)
-
-            if prepared.rows:
-                await self._write(tx, prepared)
+            old_keys = await self._delete_returning(tx, where)
+            await self._write(tx, prepared)
 
         return old_keys
 
