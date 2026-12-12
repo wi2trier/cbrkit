@@ -127,6 +127,14 @@ def test_maintenance_merges_duplicates_and_removes_by_competence():
     assert dict(asyncio.run(storage.get_index())) == {0: 1.005, 3: 9.0}
 
 
+def test_maintenance_keeps_partitions_separate_at_zero() -> None:
+    changes = cbrkit.maintain.Maintainer[int, int](
+        measure=cbrkit.sim.generic.Equality(), duplicate=0, partition=lambda x: x % 2
+    ).plan({0: 0, 1: 1, 2: 2})
+
+    assert [change.key for change in changes.items] == [2]
+
+
 def test_maintenance_removes_inconsistent_cases():
     # problems are the first, solutions the second value, case 1 has a deviating solution
     cases = {0: (1.0, 1.0), 1: (1.1, 9.0), 2: (1.2, 1.2)}
@@ -137,9 +145,15 @@ def test_maintenance_removes_inconsistent_cases():
     def solution(case: tuple[float, float], query: tuple[float, float]) -> float:
         return Linear(max_distance=10)(case[1], query[1])
 
-    changes = cbrkit.maintain.Maintainer(
+    maintainer = cbrkit.maintain.Maintainer(
         measure=problem, competence=0.9, solution_measure=solution, consistency=0.5
-    ).plan(cases)
+    )
+    unresolved = maintainer.plan({0: cases[0], 1: cases[1]})
+
+    assert not unresolved.items
+    assert len(unresolved.reviews) == 2
+
+    changes = maintainer.plan(cases)
 
     assert [(c.op, c.key, c.rule) for c in changes.items] == [
         ("remove", 1, "consistency")

@@ -293,8 +293,10 @@ def duplicates[K](matrix: Matrix[K], duplicate: float) -> list[list[K]]:
                 other
                 for other in keys[index + 1 :]
                 if other not in grouped
-                and matrix[first].get(other, 0.0) >= duplicate
-                and matrix[other].get(first, 0.0) >= duplicate
+                and other in matrix[first]
+                and first in matrix[other]
+                and matrix[first][other] >= duplicate
+                and matrix[other][first] >= duplicate
             ),
         ]
 

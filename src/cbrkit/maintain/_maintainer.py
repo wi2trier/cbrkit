@@ -151,7 +151,7 @@ class Maintainer[K = Any, V = Any]:
         )
         kept = {change.key for change in updates}
         removals += self._inconsistent(
-            reviewed, consistency, kept | {change.key for change in removals}
+            reviewed, consistency, {change.key for change in removals}, kept
         )
         removals += self._surplus(
             matrix, self.competence, {change.key for change in removals}, uses, kept
@@ -216,27 +216,40 @@ class Maintainer[K = Any, V = Any]:
         self,
         reviewed: Competence[K],
         consistency: Mapping[K, float],
-        excluded: Collection[K],
+        removed: set[K],
+        kept: set[K],
     ) -> list[Remove[K]]:
-        """Removes the cases whose solvers disagree with them, except the excluded ones."""
+        """Only remove an inconsistent case when a solver survives the run."""
         if self.consistency is None:
             return []
 
         removals: list[Remove[K]] = []
 
-        for key in sorted_keys(consistency):
-            if key not in excluded and consistency[key] < self.consistency:
-                solvers = sorted_keys(reviewed.reachability[key] - {key})
-                removals.append(
-                    Remove(
-                        key=key,
-                        rule="consistency",
-                        reason=f"The case is solved by cases {solvers!r}, whose solutions are"
-                        f" {consistency[key]:.3f} similar to its own on average, below {self.consistency}.",
-                        score=consistency[key],
-                        related=tuple(solvers),
-                    )
+        candidates = {
+            key for key, score in consistency.items() if score < self.consistency
+        } - removed - kept
+
+        for key in sorted_keys(candidates):
+            solvers = sorted_keys(reviewed.reachability[key] - {key})
+            survivors = [k for k in solvers if k not in candidates and k not in removed]
+
+            if not survivors:
+                # Leave unresolved contradictions for review.
+                kept.add(key)
+
+                continue
+
+            kept.add(survivors[0])
+            removals.append(
+                Remove(
+                    key=key,
+                    rule="consistency",
+                    reason=f"The case is solved by cases {solvers!r}, whose solutions are"
+                    f" {consistency[key]:.3f} similar to its own on average, below {self.consistency}.",
+                    score=consistency[key],
+                    related=tuple(solvers),
                 )
+            )
 
         return removals
 
