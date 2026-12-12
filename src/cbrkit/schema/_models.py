@@ -1,12 +1,11 @@
 from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import Annotated, Any, get_type_hints
+from typing import Annotated, Any, TypeAliasType, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, Field, GetCoreSchemaHandler, create_model
 from pydantic_core import CoreSchema
 
 from .._shared.family import Family, using
-from .._shared.models import any_annotation
 
 __all__ = ["SerializedAs", "Unit", "extend", "nests"]
 
@@ -57,8 +56,27 @@ def nests(cls: type[Any], predicate: Callable[[Any], bool]) -> bool:
         (True, False)
     """
     hints = get_type_hints(cls, include_extras=True)
+    seen: set[int] = set()
 
-    return any(any_annotation(hints[f.name], predicate) for f in fields(cls))
+    def matches(annotation: Any) -> bool:
+        if id(annotation) in seen:
+            return False
+
+        seen.add(id(annotation))
+
+        if predicate(annotation):
+            return True
+
+        if isinstance(annotation, TypeAliasType):
+            return matches(annotation.__value__)
+
+        origin = get_origin(annotation)
+
+        return any(map(matches, get_args(annotation))) or (
+            origin is not None and matches(origin)
+        )
+
+    return any(matches(hints[f.name]) for f in fields(cls))
 
 
 def extend[M: BaseModel](model: type[M], *families: Family) -> type[M]:

@@ -5,13 +5,12 @@ A field that only Python code sets is `PythonOnly`, and one that a dataclass der
 while a model keeps such state in a `pydantic.PrivateAttr`, which validating another instance leaves out rather than refuses.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, KeysView, Mapping
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from functools import lru_cache
 from typing import (
     Annotated,
     Any,
-    TypeAliasType,
     TypeVar,
     get_args,
     get_origin,
@@ -36,11 +35,10 @@ __all__ = [
     "Model",
     "PythonOnly",
     "Runtime",
-    "any_annotation",
+    "check_python_only",
     "derive",
     "is_serializable",
     "json_serializer",
-    "refuse_python_only",
     "serializable",
 ]
 
@@ -100,8 +98,11 @@ class Model(BaseModel):
 
 
 @lru_cache(maxsize=512)
-def python_only(cls: type[Any]) -> Mapping[str, Any]:
+def _python_only(cls: type[Any]) -> Mapping[str, Any]:
     """Defaults of the `PythonOnly` fields of a dataclass by field name."""
+    if not is_serializable(cls):
+        return {}
+
     hints = get_type_hints(cls, include_extras=True)
     defaults: dict[str, Any] = {}
 
@@ -117,38 +118,22 @@ def python_only(cls: type[Any]) -> Mapping[str, Any]:
     return defaults
 
 
-def refuse_python_only(value: Any) -> None:
-    """Raises if a `PythonOnly` field of a value or of one nested in it holds more than its default, which serializing it would drop.
+def check_python_only(value: object, /) -> KeysView[str]:
+    """Checks the fields omitted from serialization and returns their names.
 
     Raises:
-        ValueError: If a field of a `serializable` dataclass differs from its default.
+        ValueError: If a `PythonOnly` field differs from its default.
     """
-    children: list[Any]
+    cls = type(value)
+    defaults = _python_only(cls)
 
-    if isinstance(value, BaseModel):
-        children = [getattr(value, name) for name in type(value).model_fields]
-    elif is_dataclass(value) and not isinstance(value, type):
-        cls = type(value)
-        defaults = python_only(cls) if is_serializable(cls) else {}
+    for name, default in defaults.items():
+        if getattr(value, name) != default:
+            raise ValueError(
+                f"{cls.__name__}.{name} holds a custom value that cannot be serialized"
+            )
 
-        for name, default in defaults.items():
-            if getattr(value, name) != default:
-                raise ValueError(
-                    f"{cls.__name__}.{name} holds a custom value that cannot be serialized"
-                )
-
-        children = [
-            getattr(value, f.name) for f in fields(value) if f.name not in defaults
-        ]
-    elif isinstance(value, Mapping):
-        children = list(value.values())
-    elif isinstance(value, list | tuple | set | frozenset):
-        children = list(value)
-    else:
-        return
-
-    for child in children:
-        refuse_python_only(child)
+    return defaults.keys()
 
 
 def json_serializer(function: Callable[[Any], object], /) -> SchemaSerializer:
@@ -176,31 +161,6 @@ class Runtime:
         self, source: Any, handler: GetCoreSchemaHandler, /
     ) -> CoreSchema:
         return handler.generate_schema(self.annotation)
-
-
-def any_annotation(
-    annotation: Any, predicate: Callable[[Any], bool], seen: set[int] | None = None
-) -> bool:
-    """Whether a predicate holds for a type or a type nested in it, also behind type aliases and in metadata."""
-    if predicate(annotation):
-        return True
-
-    seen = set() if seen is None else seen
-
-    if id(annotation) in seen:
-        return False
-
-    seen.add(id(annotation))
-
-    if isinstance(annotation, TypeAliasType):
-        return any_annotation(annotation.__value__, predicate, seen)
-
-    origin = get_origin(annotation)
-
-    return any(
-        any_annotation(arg, predicate, seen)
-        for arg in (*get_args(annotation), *([origin] if origin else []))
-    )
 
 
 def is_serializable(cls: type[Any], /) -> bool:

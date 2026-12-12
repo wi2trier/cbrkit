@@ -23,7 +23,7 @@ from pydantic import (
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, core_schema
 
-from .models import derive, is_serializable, python_only
+from .models import check_python_only, derive, is_serializable
 
 __all__ = ["Family", "adapter", "kind_of", "resolve", "scope", "using"]
 
@@ -265,11 +265,7 @@ class Family:
                 f"{cls.__name__} is no {self.name} kind and cannot be serialized"
             )
 
-        for name, default in python_only(cls).items():
-            if getattr(value, name) != default:
-                raise ValueError(
-                    f"{cls.__name__}.{name} holds a custom value that cannot be serialized"
-                )
+        _ = check_python_only(value)
 
         return handler(value)
 

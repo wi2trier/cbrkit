@@ -5,8 +5,8 @@ serialized by their fields and the `kind` of their family,
 so this module only adds what the sidecar needs beyond them.
 """
 
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Iterable, Mapping
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
@@ -22,7 +22,7 @@ from pydantic import (
 from .._phase import Ranking
 from .._shared.canonical import canonical_json
 from .._shared.files import atomic_write
-from .._shared.models import refuse_python_only
+from .._shared.models import check_python_only
 from ..io import Source, companion
 from ..limits import Limits
 from ..maintain import Maintainer
@@ -245,6 +245,28 @@ class MeasureModel(RootModel[Measure[Any, Any]]):
     """Any similarity measure, serialized by its kind if it is one of `cbrkit.sim.MEASURES`."""
 
 
+def _check_bindings(value: object) -> None:
+    """Refuses custom Python values that rebinding the configuration would drop."""
+    children: Iterable[object]
+
+    if isinstance(value, BaseModel):
+        children = (getattr(value, name) for name in type(value).model_fields)
+    elif is_dataclass(value) and not isinstance(value, type):
+        omitted = check_python_only(value)
+        children = (
+            getattr(value, f.name) for f in fields(value) if f.name not in omitted
+        )
+    elif isinstance(value, Mapping):
+        children = value.values()
+    elif isinstance(value, list | tuple | set | frozenset):
+        children = value
+    else:
+        return
+
+    for child in children:
+        _check_bindings(child)
+
+
 def _bind[M: BaseModel](model: M, embedders: Embedders, models: Models) -> M:
     """Validates a model again with the embedders and language models of the host, which every name it refers to needs.
 
@@ -252,7 +274,7 @@ def _bind[M: BaseModel](model: M, embedders: Embedders, models: Models) -> M:
         cbrkit.errors.Unbound: If an embedder or language model is bound to no function.
         ValueError: If a field that only Python code sets, such as a `partition`, holds a custom value that validating again would drop.
     """
-    refuse_python_only(model)
+    _check_bindings(model)
     context = {Embedder: embedders, LanguageModel: models}
 
     return type(model).model_validate(model.model_dump(), context=context)
