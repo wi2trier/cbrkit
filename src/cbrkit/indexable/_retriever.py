@@ -8,10 +8,9 @@ from typing import Protocol, assert_never, override
 import numpy as np
 
 from .._phase import Ranking
-from .._shared.aio import invoke_counted
 from .._shared.fusion import RRF_K
 from .._util import fuse_rankings
-from ..aio import gather
+from ..aio import gather, invoke_counted
 from ..sim.embed import for_queries
 from ..typing import (
     Batch,

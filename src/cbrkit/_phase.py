@@ -134,4 +134,7 @@ async def gather_all[K, V, S: Float](
     """Run functions of the cycle concurrently, giving the selections of all of them for every batch."""
     results = await gather(lambda func: func(batches), funcs)
 
+    if any(len(result) != len(batches) for result in results):
+        raise ValueError("Expected one selection per batch")
+
     return [[result[idx] for result in results] for idx in range(len(batches))]

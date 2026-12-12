@@ -17,11 +17,10 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
-    Sequence,
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from functools import partial
-from typing import Any, Concatenate
+from typing import Any
 
 import anyio
 import anyio.from_thread
@@ -31,7 +30,6 @@ from anyio.lowlevel import RunVar
 
 __all__ = [
     "gather",
-    "invoke_counted",
     "run_sync",
     "shielded",
     "task_group",
@@ -103,36 +101,6 @@ def run_sync[T](coroutine: Coroutine[Any, Any, T], /) -> T:
         coroutine.close()
 
         raise
-
-
-async def invoke_counted[T, R, **P](
-    func: Callable[Concatenate[Sequence[T], P], Awaitable[Sequence[R]]],
-    inputs: Sequence[T],
-    /,
-    *args: P.args,
-    **kwargs: P.kwargs,
-) -> Sequence[R]:
-    """Awaits a function that maps a sequence of inputs to a sequence of results, such as a model, and checks the count of its results.
-
-    Raises:
-        ValueError: If the function returns another number of results than inputs.
-
-    Examples:
-        >>> async def twice(texts: Sequence[str]) -> list[str]:
-        ...     return [*texts, *texts]
-        >>> anyio.run(invoke_counted, twice, ["a"])
-        Traceback (most recent call last):
-        ...
-        ValueError: The function returned 2 results for 1 inputs
-    """
-    results = await func(inputs, *args, **kwargs)
-
-    if len(results) != len(inputs):
-        raise ValueError(
-            f"The function returned {len(results)} results for {len(inputs)} inputs"
-        )
-
-    return results
 
 
 @asynccontextmanager

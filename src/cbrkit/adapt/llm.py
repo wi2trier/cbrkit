@@ -7,9 +7,8 @@ from typing import Annotated, Any, override
 
 from pydantic import JsonValue
 
-from .._shared.aio import invoke_counted
 from .._shared.family import adapter
-from ..aio import run_sync
+from ..aio import invoke_counted, run_sync
 from ..helpers import BatchFunc, replace_attributes
 from ..schema import SerializedAs, serializable
 from ..sim.llm import LanguageModel, prompt

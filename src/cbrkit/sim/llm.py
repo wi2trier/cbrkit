@@ -28,8 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_json
 
 from .._lazy import EXTRAS
-from .._shared.aio import invoke_counted
-from ..aio import run_sync
+from ..aio import invoke_counted, run_sync
 from ..helpers import BatchFunc
 from ..model.similarity import CritiqueSim
 from ..schema import HostFunction, SerializedAs, get_name, serializable

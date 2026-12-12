@@ -440,3 +440,18 @@ def test_distribute_runs_at_most_its_concurrency_of_calls_at_once() -> None:
     asyncio.run(distribute([Batch({}, 0) for _ in range(6)]))
 
     assert peak == 2
+
+
+@pytest.mark.parametrize("count", [0, 2])
+async def test_wrappers_require_one_selection_per_batch(count: int) -> None:
+    async def broken(
+        batches: Sequence[Batch[int, int]],
+    ) -> list[Selection[int, int]]:
+        return [Selection({}, {}) for _ in range(count)]
+
+    for wrapper in (
+        cbrkit.retrieve.Distribute(retriever=broken),
+        cbrkit.retrieve.Fuse(retrievers=[broken]),
+    ):
+        with pytest.raises(ValueError):
+            await wrapper([Batch({}, 1)])

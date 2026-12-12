@@ -320,4 +320,4 @@ class Distribute[K, V, S: Float](CbrFunc[K, V, S]):
                 limit=self.concurrency,
             )
 
-        return [result[0] for result in results]
+        return [selection for (selection,) in results]
