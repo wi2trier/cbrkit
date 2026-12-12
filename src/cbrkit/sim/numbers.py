@@ -43,8 +43,8 @@ def _arrays(
 ) -> tuple[Numbers, Numbers]:
     x, y = _array(cases), _array(queries)
 
-    # A float in either column can round an integer pair before subtraction.
-    if "f" in (x.dtype.kind, y.dtype.kind) and any(
+    # A mixed column may already have rounded a large integer to the boundary.
+    if any(
         np.any(column >= 2**53) or np.any(column <= -(2**53)) for column in (x, y)
     ):
         return np.asarray(cases, dtype=object), np.asarray(queries, dtype=object)
@@ -54,10 +54,13 @@ def _arrays(
 
 def _distance(x: Numbers, y: Numbers) -> NumpyArray:
     """The absolute differences, computed exactly for integers."""
-    if x.dtype.kind in "iu" and y.dtype.kind in "iu":
-        return np.abs(x.astype(object) - y.astype(object)).astype(np.float64)
+    if "O" in (x.dtype.kind, y.dtype.kind):
+        return np.abs(x - y).astype(np.float64)
 
-    return np.abs(x - y).astype(np.float64)
+    # The remaining integers are exactly representable and cannot overflow here.
+    delta = np.subtract(x, y, dtype=np.float64)
+
+    return np.abs(delta, out=delta)
 
 
 def _distances(cases: Sequence[Number], queries: Sequence[Number]) -> NumpyArray:

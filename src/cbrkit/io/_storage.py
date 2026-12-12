@@ -19,7 +19,8 @@ from ..errors import Conflict, Refused
 from ..helpers import frozendict
 from ..limits import Limits
 from ..typing import Casebase, FilePath, Patch, Storage
-from ._casebase import Source, file_contents, load
+from ._casebase import Source, file_contents, load, load_files
+from ._keyed import check_positions
 from ._tabular import patch_records
 
 __all__ = ["FileStorage", "render"]
@@ -53,13 +54,10 @@ def _after(
     """
     cases = writes.apply(stored)
 
-    if (
-        source.folder
-        or source.key_column is not None
-        or source.keys is not int
-        or not writes.deleted
-    ):
+    if source.mapping or source.key_column is not None or not writes.deleted:
         return cases
+
+    check_positions(list(stored))
 
     if not writes.written.keys() <= stored.keys():
         raise Refused(
@@ -75,6 +73,7 @@ def _contents(
     stored: Casebase[Any, Any],
     writes: Writes[Any, Any],
     original: bytes | None,
+    limits: Limits = Limits(),
 ) -> dict[Path, bytes | None]:
     """The files that writing and deleting cases produces, a single record file with an `original` keeping its untouched records verbatim.
 
@@ -85,6 +84,7 @@ def _contents(
         return file_contents(path, source, writes.written, writes.deleted)
 
     cases = _after(source, stored, writes)
+    limits.check_cases(len(cases))
 
     if (
         original is not None
@@ -254,33 +254,23 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
             stamp, stored = self._current()
             writes = _plan(self.source, stored, patch)
             original = None if stamp is None else self.path.read_bytes()
-            files = _contents(self.path, self.source, stored, writes, original)
+            files = _contents(
+                self.path, self.source, stored, writes, original, self.limits
+            )
+            written = files[self.path]
+
+            if written is not None and self.limits.max_bytes is not None:
+                if self.source.format in ("csv", "parquet"):
+                    # A decoded table can be larger than its serialized bytes.
+                    load_files({self.path.name: written}, self.source, self.limits)
+                else:
+                    self.limits.check_bytes(len(written))
 
             if _stamp(self.path) != stamp:
                 raise Conflict("The file changed since its cases were loaded")
 
-            written = files.get(self.path)
-
-            if (
-                self.limits.max_cases is not None
-                and len(writes.apply(stored)) > self.limits.max_cases
-            ):
-                raise Refused(
-                    f"The patch would exceed the limit of {self.limits.max_cases} cases"
-                )
-
-            if (
-                self.limits.max_bytes is not None
-                and written is not None
-                and len(written) > self.limits.max_bytes
-            ):
-                raise Refused(
-                    f"The patch would exceed the limit of {self.limits.max_bytes} bytes"
-                )
-
-            for path, data in files.items():
-                if data is not None:
-                    atomic_write(path, data)
+            if written is not None:
+                atomic_write(self.path, written)
 
             self._snapshot = None
 

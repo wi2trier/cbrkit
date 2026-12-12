@@ -117,7 +117,7 @@ def tsvector_computed(source: str, config: Sequence[str] = ("simple",)) -> sa.Co
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
-    """PostgreSQL/pgvector tabular storage.
+    """Tabular storage for PostgreSQL 17 or newer with pgvector.
 
     Extends `SQLStorage` with two system columns derived from
     the inherited `value_column` (the embeddable text column):
@@ -568,9 +568,9 @@ class PgvectorRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, Pgvector[K, An
     Several retrievers can share one storage to search it with different settings.
     The casebase of a result holds the text column, read full rows from the storage.
     The statements of one call run concurrently, see `SQLAlchemyVectorRetriever`.
-    Every search scans the HNSW index iteratively (pgvector 0.8), since a filtered scan
-    otherwise filters only the `hnsw.ef_search` nearest rows and returns fewer than its limit,
-    and in `strict_order`, since the results stay in distance order, so the `LIMIT` of the statement keeps the nearest rows.
+    PostgreSQL 17 and newer can use HNSW for distance order and an incremental sort to break ties by key.
+    Iterative scans in pgvector 0.8 let a filtered search keep looking beyond the first `hnsw.ef_search` rows.
+    The `strict_order` setting keeps the results in distance order.
     """
 
     @override

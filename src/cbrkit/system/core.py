@@ -178,7 +178,7 @@ class System[K, V]:
         limits: Bounds of a request, those of the configuration if built by `from_config`.
         config: The specification that describes the cases and the system, which explanations derive the measures of their similarities from
             and the operations their models of cases, None if built from the fields.
-        described: The description of the case base if its cases are fixed, which `describe` returns without scanning them again.
+        described: A snapshot and its description, reused while the storage holds that snapshot.
 
     Examples:
         >>> import asyncio
@@ -223,7 +223,7 @@ class System[K, V]:
     searches_storage: bool = False
     limits: Limits = field(default_factory=Limits)
     config: Config | None = None
-    described: Description | None = None
+    described: tuple[Casebase[K, V], Description] | None = field(default=None, repr=False)
 
     @classmethod
     def from_config(
@@ -308,7 +308,7 @@ class System[K, V]:
     ) -> System[Any, Any]:
         """Builds a system over files in memory that `cbrkit.system.load` read, with a configuration inferred from the cases.
 
-        The cases stay in memory and are never written.
+        Changes stay in this system's memory and leave the loaded cases untouched.
         The embedders keep the vectors of the cases in the loaded case base,
         so a system built from it again through a `CaseBaseCache` embeds them only once.
         The bound configuration and the description are built once for the same embedders, models, and limits,
@@ -346,12 +346,11 @@ class System[K, V]:
                 limits,
             )
 
-            return replace(
-                system,
-                described=describe(
-                    system.specification, loaded.cases, limit=system.limits.max_limit
-                ),
+            description = describe(
+                system.specification, loaded.cases, limit=system.limits.max_limit
             )
+
+            return replace(system, described=(loaded.cases, description))
 
         key = (dict(embedders or {}), dict(models or {}), limits)
 
@@ -649,10 +648,10 @@ class System[K, V]:
 
         Use it to learn what a query may name before retrieving, or what the cases look like.
         """
-        if self.described is not None:
-            return self.described
-
         cases = None if self._searches_storage else await self.storage.get_index()
+
+        if self.described is not None and cases is self.described[0]:
+            return self.described[1]
 
         return await to_thread(
             describe, self.specification, cases, limit=self._limit(None)

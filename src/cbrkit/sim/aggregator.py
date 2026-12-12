@@ -183,11 +183,12 @@ def _rowwise[K](
     )
 
 
-# a classic alias, since pydantic ignores the metadata of `type` aliases
 Aggregation = Annotated[AggregatorFunc[str], SerializedAs(Aggregator)]
 """An aggregator of any implementation that serializes as an `Aggregator`, for the fields of the measures."""
 
-PositionalAggregation = Annotated[AggregatorFunc[int], SerializedAs(Aggregator)]
+PositionalAggregation = Annotated[
+    AggregatorFunc[int], SerializedAs(Aggregator[int], name="PositionalAggregator")
+]
 """An aggregator by position that serializes as an `Aggregator`, for the fields that aggregate the results of functions in order."""
 
 

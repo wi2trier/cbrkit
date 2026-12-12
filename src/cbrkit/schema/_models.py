@@ -19,6 +19,7 @@ class SerializedAs:
 
     Args:
         cls: The class that the field validates and serializes as.
+        name: The schema definition name for a specialization of a generic dataclass.
 
     Examples:
         >>> from collections.abc import Callable
@@ -34,11 +35,22 @@ class SerializedAs:
     """
 
     cls: type
+    name: str | None = None
 
     def __get_pydantic_core_schema__(
         self, source: Any, handler: GetCoreSchemaHandler
     ) -> CoreSchema:
-        return handler.generate_schema(self.cls)
+        schema = handler.generate_schema(self.cls)
+
+        if self.name is None:
+            return schema
+
+        resolved = handler.resolve_ref_schema(schema)
+
+        if resolved["type"] != "dataclass":
+            raise TypeError("Only a dataclass can have a custom schema name")
+
+        return {**resolved, "ref": self.name}
 
 
 type Unit = Annotated[float, Field(ge=0, le=1)]

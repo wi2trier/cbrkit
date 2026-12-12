@@ -443,6 +443,18 @@ def test_load_bounds_and_caches_the_case_base():
         cbrkit.system.load(files, limits=spec.Limits(max_cases=1))
 
 
+async def test_loaded_description_follows_the_current_snapshot() -> None:
+    loaded = cbrkit.system.load({"cars.json": b'[{"price": 1}, {"price": 9}]'})
+    system = System.from_loaded(loaded)
+    original = await system.describe()
+    await system.forget(lambda case: case["price"] > 5, "obsolete")
+    current = await system.describe()
+
+    assert current.count == 1
+    assert current.attributes[0].bounds == (1, 1)
+    assert await System.from_loaded(loaded).describe() is original
+
+
 def test_loaded_embeddings_belong_to_their_embedder():
     loaded = cbrkit.system.load({"cars.json": b'[{"text": "red red red red red red"}]'})
 

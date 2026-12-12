@@ -24,6 +24,7 @@ from cbrkit.indexable import (
     Dense,
     Hybrid,
     Pgvector,
+    PgvectorRetriever,
     Prepared,
     Sparse,
     SQLiteVec,
@@ -499,6 +500,47 @@ async def test_vector_storages_refuse_a_wrong_count_of_embeddings(
         await zvec.patch_index(Patch(upsert={"a": "red"}, expected=None))
 
     assert not (tmp_path / "cases").exists()
+
+
+async def test_pgvector_orders_filtered_rows_by_distance_then_key(
+    make_engine: MakeEngine,
+) -> None:
+    table = sa.Table(
+        "cases",
+        sa.MetaData(),
+        sa.Column("key", sa.Text, primary_key=True),
+        sa.Column("text", sa.Text),
+        sa.Column("vector", PGVECTOR(3)),
+    )
+    storage = Pgvector[str, str](
+        make_engine(),
+        table=table,
+        key_type=str,
+        value_column="text",
+        embedder=_toy_embed,
+        scope=table.c.text != "hidden",
+    )
+    retriever = PgvectorRetriever(
+        storage=storage,
+        where=table.c.text != "ignored",
+        limit=2,
+    )
+    conn = create_autospec(AsyncConnection, instance=True)
+    conn.execute.return_value = create_autospec(sa.Result, instance=True)
+    conn.execute.return_value.all.return_value = []
+    keys = ["a", "b", "c"]
+    search = retriever._dense(np.ones(3), keys, 2, 2)
+    await retriever._collect_rows(conn, *search)
+    stmt = conn.execute.call_args.args[0]
+    distance = table.c.vector.cosine_distance([1.0, 1.0, 1.0])
+    expected = (
+        sa.select(table.c.key, table.c.text, distance.label("distance"))
+        .where(storage.in_keys(keys), storage.scoped(retriever.where))
+        .order_by(distance, table.c.key)
+        .limit(2)
+    )
+
+    assert stmt.compare(expected)
 
 
 async def test_pgvector_deletes_keys_through_one_array_parameter(

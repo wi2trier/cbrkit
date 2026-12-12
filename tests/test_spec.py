@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -478,6 +479,22 @@ def test_sequence_and_graph_measures_round_trip():
         assert MEASURE.validate_python(dumped) == measure
 
 
+def test_blend_preserves_positional_weights() -> None:
+    config = spec.infer({0: {"price": 1.0}}, cbrkit.io.Source(format="csv"))
+    blend = cbrkit.retrieve.Blend(
+        retrievers=[
+            cbrkit.retrieve.Retriever(measure=cbrkit.sim.numbers.Linear(max_distance=d))
+            for d in (5, 10)
+        ],
+        aggregator=cbrkit.sim.Aggregator[int](weights={0: 3, 1: 1}),
+    )
+    config = config.model_copy(update={"retrieve": blend})
+    restored = spec.Config.model_validate_json(spec.dumps(config))
+
+    assert isinstance(restored.retrieve, cbrkit.retrieve.Blend)
+    assert restored.retrieve.aggregator([0.0, 0.5]) == 0.125
+
+
 def test_cycle_sections_round_trip_and_validate():
     config = spec.infer({0: {"price": 1.0}}, cbrkit.io.Source(format="csv"))
     measure = config.measure
@@ -645,6 +662,15 @@ async def test_csv_patch_checks_headers_and_keeps_new_flags_boolean(
     assert cases[1]["flag"] is True
 
 
+async def test_yaml_patch_preserves_integer_mapping_keys(tmp_path: Path) -> None:
+    path = tmp_path / "cases.yaml"
+    path.write_text("10: {a: 1}\n20: {a: 2}\n")
+    storage = cbrkit.io.FileStorage(path=path, source=cbrkit.io.detect(path))
+    await storage.patch_index(Patch(delete=[10], expected=None))
+
+    assert cbrkit.io.load(path) == {20: {"a": 2}}
+
+
 @pytest.mark.parametrize("data", ["[1]", '{"a": 1}'])
 async def test_empty_json_preserves_key_type(tmp_path: Path, data: str) -> None:
     path = tmp_path / "cases.json"
@@ -686,6 +712,41 @@ def test_file_storage_refuses_a_patch_beyond_its_limits(tmp_path):
         asyncio.run(storage.patch_index(Patch(add=[{"a": 2}], expected=None)))
 
     assert path.read_text() == '{"a":1}\n'
+
+
+async def test_jsonl_patch_checks_bytes_without_reloading(tmp_path: Path) -> None:
+    path = tmp_path / "cases.jsonl"
+    storage = cbrkit.io.FileStorage(
+        path=path,
+        source=cbrkit.io.Source(format="jsonl"),
+        limits=cbrkit.limits.Limits(max_bytes=8),
+    )
+    addition = Patch[int, dict[str, int]](add=[{"a": 1}], expected=None)
+
+    with patch.object(cbrkit.io._storage, "load_files") as reload_files:
+        await storage.patch_index(addition)
+
+        with pytest.raises(cbrkit.errors.Refused):
+            await storage.patch_index(addition)
+
+        reload_files.assert_not_called()
+
+    assert path.read_bytes() == b'{"a":1}\n'
+
+
+async def test_csv_patch_checks_decoded_size_before_writing(tmp_path: Path) -> None:
+    path = tmp_path / "cases.csv"
+    path.write_text("a\n1\n")
+    storage = cbrkit.io.FileStorage(
+        path=path,
+        source=cbrkit.io.Source(format="csv"),
+        limits=cbrkit.limits.Limits(max_bytes=60),
+    )
+
+    with pytest.raises(cbrkit.errors.Refused, match="decoded"):
+        await storage.patch_index(Patch(add=[{"a": 1}] * 20, expected=None))
+
+    assert path.read_text() == "a\n1\n"
 
 
 def test_file_storage_refuses_a_file_that_changed_while_it_writes(

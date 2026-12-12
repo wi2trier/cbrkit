@@ -153,6 +153,9 @@ def test_numeric_columns_validate_like_scalars() -> None:
     big = 2**60
 
     assert sim.columns([big], [big + 1]).tolist() == [sim(big, big + 1)] == [0.9]
+    assert sim.columns([-(2**63)], [2**63 - 1]).tolist() == [0.0]
+    assert sim.columns([2**53 + 1], [2**53]).tolist() == [0.9]
+    assert sim.columns([0, 5], [5, 0]).tolist() == [0.5, 0.5]
 
     assert sim.columns([big, 0.5], [big + 1, 0.5]).tolist() == [0.9, 1.0]
     assert sim.columns([0, big + 1], [0.5, big]).tolist() == [0.95, 0.9]

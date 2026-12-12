@@ -69,7 +69,7 @@ The core needs no extra, the optional dependencies are grouped as follows (`all`
 - **Language and embedding models:** `pydantic-ai` (every provider of Pydantic AI), `http` (rerank endpoints)
 - **Text and embeddings:** `bm25`, `transformers` (Sentence Transformers with PyTorch)
 - **Graphs:** `bpmn` (BPMN 2.0 documents), `graphs` (NetworkX and rustworkx), `graphviz`
-- **Data:** `fastexcel` (xlsx), `sql` (SQLAlchemy), `pgvector`, `sqlite-vec`, `zvec`
+- **Data:** `fastexcel` (xlsx), `sql` (SQLAlchemy), `pgvector` (PostgreSQL 17 or newer), `sqlite-vec`, `zvec`
 
 Names that need an extra, such as `cbrkit.sim.embed.SentenceTransformers`, are imported on first access, so `import cbrkit` stays fast, and a missing extra raises an `AttributeError` that names it when the name is read from its module (`cbrkit.sim.embed.SentenceTransformers`), while a `from` import raises the plain `ImportError`.
 

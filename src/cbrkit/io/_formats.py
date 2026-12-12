@@ -494,13 +494,12 @@ def dump_cases(
     casebase: Casebase[Any, Any],
     key_column: str | None = None,
     *,
-    key_type: type[int | str] = int,
+    as_mapping: bool = False,
 ) -> bytes:
     r"""Writes a case base in a format, the counterpart of `parse_cases`.
 
     Records with a `key_column` are written as records in key order with their keys in that field,
-    and without one a format that holds mappings writes a case base with string keys as a mapping,
-    since records without a key column are keyed by their positions.
+    and a mapping keeps its keys even if they are integers.
 
     Raises:
         cbrkit.errors.Refused: If the format is read-only, or cases keyed by position miss a position.
@@ -514,7 +513,7 @@ def dump_cases(
     if (
         key_column is None
         and FORMATS[name].mappings
-        and (all(isinstance(k, str) for k in casebase) if casebase else key_type is str)
+        and (as_mapping or casebase and all(isinstance(k, str) for k in casebase))
     ):
         return serialize_document(name, dict(casebase))
 

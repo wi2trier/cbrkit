@@ -118,6 +118,16 @@ class Source(Model):
         return str if named or self.key_column is not None else int
 
     @property
+    def mapping(self) -> bool:
+        """Whether the file stores explicit keys, including integer keys in YAML."""
+        return (
+            not self.folder
+            and self.key_column is None
+            and self.format in ("json", "yaml")
+            and (self.keys is str or self.format == "yaml" and self.key_type == "int")
+        )
+
+    @property
     def writable(self) -> bool:
         """Whether cases can be written, false for BPMN, the formats without a serializer, and a single text file.
 
@@ -620,7 +630,7 @@ def file_contents(
 
         return {
             path: dump_cases(
-                source.format, plain, source.key_column, key_type=source.keys
+                source.format, plain, source.key_column, as_mapping=source.mapping
             )
         }
 
@@ -661,7 +671,7 @@ def save(path: FilePath, source: Source, casebase: Casebase[Any, Any]) -> None:
 
     A folder export publishes a complete case base into a new or empty destination, which it refuses otherwise.
     A JSON or YAML file keeps its shape: records with a `key_column` stay records,
-    and without one it holds a mapping if its keys are strings, and a list of records otherwise.
+    and mappings keep their keys, including integer keys in YAML.
 
     Raises:
         cbrkit.errors.Refused: For read-only case bases, see `Source.writable`,
