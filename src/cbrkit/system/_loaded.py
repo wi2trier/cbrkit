@@ -13,8 +13,10 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from typing import Any, override
 
+from pydantic import JsonValue
+
 from ..helpers import frozendict
-from ..io import Polars, decoded_size, load_detected
+from ..io import FileKey, Polars, decoded_size, load_detected
 from ..limits import Limits
 from ..sim.embed.core import Keyed
 from ..spec import Config, case_model, infer
@@ -93,14 +95,14 @@ class Loaded[V]:
     """
 
     config: Config
-    cases: frozendict[Any, V]
+    cases: frozendict[FileKey, V]
     size: int
     on_grow: Callable[[], None] | None = field(default=None, repr=False)
     _embeddings: dict[str, tuple[EmbeddingFunc[str, NumpyArray], _Store]] = field(
         default_factory=dict, init=False, repr=False
     )
-    _query_schema: dict[str, Any] | None = field(default=None, init=False, repr=False)
-    _kept: tuple[object, Any] | None = field(default=None, init=False, repr=False)
+    _query_schema: dict[str, JsonValue] | None = field(default=None, init=False, repr=False)
+    _kept: tuple[Any, Any] | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
@@ -121,7 +123,7 @@ class Loaded[V]:
 
             return kept[1]
 
-    def query_schema(self) -> dict[str, Any]:
+    def query_schema(self) -> dict[str, JsonValue]:
         """The JSON Schema of a query, listing the values of a categorical attribute and the range of a number, empty for graphs.
 
         It is computed on first use and kept, so the caller shares the dictionary and does not mutate it.
@@ -136,7 +138,7 @@ class Loaded[V]:
 
             return self._query_schema
 
-    def memoized[T](self, key: object, build: Callable[[], T]) -> T:
+    def memoized[T](self, key: Any, build: Callable[[], T]) -> T:
         """The value that `build` gave for an equal key last time, built anew for another key, so a host that asks for the same value on every request builds it once."""
         with self._lock:
             kept = self._kept

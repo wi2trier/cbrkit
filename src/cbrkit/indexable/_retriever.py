@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol, assert_never, override
+from typing import ClassVar, Protocol, assert_never, override
 
 import numpy as np
 
@@ -145,6 +145,7 @@ class VectorStorageRetriever[K, St: VectorStorage](
         oversample: Factor of the limit that each ranking of a hybrid search returns before the fusion.
     """
 
+    searches_storage: ClassVar[bool] = True
     storage: St
     search: Search | None = None
     query_embedder: EmbeddingFunc[str, NumpyArray] | None = None

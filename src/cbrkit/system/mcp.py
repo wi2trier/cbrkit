@@ -31,7 +31,7 @@ with EXTRAS.hint("cbrkit.system.mcp"):
 __all__ = ["server"]
 
 
-def _instructions(enabled: Iterable[Operation]) -> str:
+def _instructions[K, V](enabled: Iterable[Operation[K, V]]) -> str:
     """The instructions of a server whose tools are the enabled operations, each told by the first line of its description."""
     tools = "\n".join(
         f"- {operation.name}: {operation.summary}" for operation in enabled
@@ -59,7 +59,7 @@ class _OperationTool(FunctionTool):
         return ToolResult(structured_content=raw_value.model_dump(mode="json"))
 
 
-def server(system: System[Any, Any]) -> FastMCP:
+def server[K, V](system: System[K, V]) -> FastMCP:
     """An MCP server with the operations that the specification of a system enables.
 
     Run it over stdio with `server(system).run()`,

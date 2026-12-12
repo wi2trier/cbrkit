@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, replace
+from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
@@ -10,25 +11,33 @@ from pydantic_core import from_json
 import cbrkit
 
 
+def test_run_query_skips_step_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    cases = {0: "a", 1: "b"}
+    retrieve = cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality(), limit=1)
+    revise = cbrkit.revise.Reviser(measure=cbrkit.sim.generic.Equality())
+    expected = cbrkit.cycle.run_sync(cases, {0: "b"}, retrieve, revise)[0]
+    monkeypatch.setattr(cbrkit.cycle, "get_metadata", pytest.fail)
+
+    assert cbrkit.cycle.run_query_sync(cases, "b", retrieve, revise) == expected
+
+
 def test_simple(cars_csv_casebase, car_query):
     casebase = cars_csv_casebase
 
-    retriever = cbrkit.retrieve.Retriever(
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "manufacturer": cbrkit.sim.taxonomy.Taxonomy(
-                    taxonomy=cbrkit.sim.taxonomy.load("./data/cars-taxonomy.yaml"),
-                    measure=cbrkit.sim.taxonomy.WuPalmer(),
-                ),
-                "make": cbrkit.sim.strings.Levenshtein(),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=100000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
-        limit=5,
+    measure = cbrkit.sim.AttributeValue(
+        attributes={
+            "price": cbrkit.sim.numbers.Linear(max_distance=100000),
+            "year": cbrkit.sim.numbers.Linear(max_distance=50),
+            "manufacturer": cbrkit.sim.taxonomy.Taxonomy(
+                taxonomy=cbrkit.sim.taxonomy.load("./data/cars-taxonomy.yaml"),
+                measure=cbrkit.sim.taxonomy.WuPalmer(),
+            ),
+            "make": cbrkit.sim.strings.Levenshtein(),
+            "miles": cbrkit.sim.numbers.Linear(max_distance=100000),
+        },
+        aggregator=cbrkit.sim.Aggregator(),
     )
+    retriever = cbrkit.retrieve.Retriever(measure=measure, limit=5)
 
     reuser = cbrkit.reuse.Reuser(
         limit=None,
@@ -46,19 +55,7 @@ def test_simple(cars_csv_casebase, car_query):
                 "miles": cbrkit.adapt.numbers.Aggregate(),
             }
         ),
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "manufacturer": cbrkit.sim.taxonomy.Taxonomy(
-                    taxonomy=cbrkit.sim.taxonomy.load("./data/cars-taxonomy.yaml"),
-                    measure=cbrkit.sim.taxonomy.WuPalmer(),
-                ),
-                "make": cbrkit.sim.strings.Levenshtein(),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=100000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
+        measure=measure,
     )
 
     result = cbrkit.cycle.run_sync(casebase, {"q": car_query}, retriever, reuser)
@@ -68,23 +65,24 @@ def test_simple(cars_csv_casebase, car_query):
     assert result["q"] == reuse
 
 
+def _car_measure() -> cbrkit.sim.AttributeValue[dict[str, Any], float]:
+    return cbrkit.sim.AttributeValue(
+        attributes={
+            "price": cbrkit.sim.numbers.Linear(max_distance=100000),
+            "year": cbrkit.sim.numbers.Linear(max_distance=50),
+            "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
+        },
+        aggregator=cbrkit.sim.Aggregator(),
+    )
+
+
 def test_multi_query_retrieval(cars_csv_casebase):
     """Test run with multiple queries simultaneously."""
     casebase = cars_csv_casebase
-    query_keys = [10, 42]
+    query_keys = (10, 42)
     queries = {key: casebase[key] for key in query_keys}
 
-    retriever = cbrkit.retrieve.Retriever(
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
-        limit=5,
-    )
+    retriever = cbrkit.retrieve.Retriever(measure=_car_measure(), limit=5)
 
     result = cbrkit.cycle.run_sync(casebase, queries, retriever)
 
@@ -116,17 +114,7 @@ def test_multi_step_retrieval(cars_csv_casebase, car_query):
     )
 
     # Fine retriever: detailed comparison on top 5
-    fine_retriever = cbrkit.retrieve.Retriever(
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
-        limit=5,
-    )
+    fine_retriever = cbrkit.retrieve.Retriever(measure=_car_measure(), limit=5)
 
     result = cbrkit.cycle.run_sync(
         casebase, {"q": car_query}, coarse_retriever, fine_retriever
@@ -141,17 +129,7 @@ def test_reuse_retrieved_cases(cars_csv_casebase, car_query):
     """A reuser applies to the cases of an earlier retrieval."""
     casebase = cars_csv_casebase
 
-    retriever = cbrkit.retrieve.Retriever(
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
-        limit=5,
-    )
+    retriever = cbrkit.retrieve.Retriever(measure=_car_measure(), limit=5)
 
     retrieval_result = cbrkit.cycle.run_query_sync(casebase, car_query, retriever)
     assert len(retrieval_result.casebase) == 5
@@ -164,14 +142,7 @@ def test_reuse_retrieved_cases(cars_csv_casebase, car_query):
                 "miles": cbrkit.adapt.numbers.Aggregate(),
             }
         ),
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
+        measure=_car_measure(),
     )
 
     reuse_result = cbrkit.cycle.run_query_sync(
@@ -232,20 +203,10 @@ def test_full_cycle_all_phases(medium_casebase, simple_query, sim_func_simple):
 def test_eval_retrieval_integration(cars_csv_casebase):
     """Test cbrkit.eval on real retrieval results."""
     casebase = cars_csv_casebase
-    query_keys = [10, 42]
+    query_keys = (10, 42)
     queries = {key: casebase[key] for key in query_keys}
 
-    retriever = cbrkit.retrieve.Retriever(
-        measure=cbrkit.sim.AttributeValue(
-            attributes={
-                "price": cbrkit.sim.numbers.Linear(max_distance=100000),
-                "year": cbrkit.sim.numbers.Linear(max_distance=50),
-                "miles": cbrkit.sim.numbers.Linear(max_distance=1000000),
-            },
-            aggregator=cbrkit.sim.Aggregator(),
-        ),
-        limit=10,
-    )
+    retriever = cbrkit.retrieve.Retriever(measure=_car_measure(), limit=10)
 
     result = cbrkit.cycle.run_sync(casebase, queries, retriever)
 

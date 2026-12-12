@@ -20,7 +20,6 @@ import secrets
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
-from typing import Any
 
 from pydantic import BaseModel
 
@@ -103,7 +102,9 @@ class _Limit:
             await self.app(scope, receive, send)
 
 
-def _endpoint(operation: Operation) -> Callable[[BaseModel], Awaitable[Response]]:
+def _endpoint[K, V](
+    operation: Operation[K, V],
+) -> Callable[[BaseModel], Awaitable[Response]]:
     """Runs an operation for a request model of its parameters, which FastAPI reads as the body."""
 
     async def endpoint(body: BaseModel) -> Response:
@@ -127,7 +128,7 @@ def _endpoint(operation: Operation) -> Callable[[BaseModel], Awaitable[Response]
     return with_signature(endpoint, inspect.Signature([parameter]))
 
 
-def router(system: System[Any, Any]) -> APIRouter:
+def router[K, V](system: System[K, V]) -> APIRouter:
     """The routes of the operations that the specification of a system enables.
 
     Args:
@@ -158,8 +159,8 @@ async def _conflict(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 
-def app(
-    system: System[Any, Any],
+def app[K, V](
+    system: System[K, V],
     token: str | None = None,
     max_body: int = 1 << 20,
     allowed_hosts: Sequence[str] = (),

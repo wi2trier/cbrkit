@@ -8,6 +8,7 @@ if it still holds the cases that the changes were planned on.
 
 import copy
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, Any, Concatenate, Literal
 
 from pydantic import Field
@@ -15,11 +16,12 @@ from pydantic import Field
 from .._patch import retry_conflicts
 from ..aio import to_thread
 from ..schema import Model, serializable
-from ..typing import Add, Casebase, Edit, Patch, Remove, Storage, Update
+from ..typing import Add, Casebase, Edit, Index, Patch, Remove, Storage, Update
 
 __all__ = [
     "Category",
     "Changes",
+    "Planner",
     "Review",
     "apply",
     "replan",
@@ -175,6 +177,39 @@ async def apply[K, V](
     return changes.model_copy(update={"items": items, "applied": True})
 
 
+@dataclass(slots=True, frozen=True)
+class Planner[K, V]:
+    """A pure computation of changes and its need for a snapshot of the stored cases.
+
+    Args:
+        compute: Plans changes from the stored cases in a worker thread.
+        reads: Whether to read the cases and check that they still match on write.
+            An append without a duplicate check needs no snapshot.
+    """
+
+    compute: Callable[[Casebase[K, V]], Changes[K, V]]
+    reads: bool = True
+
+    async def plan(
+        self, storage: Index[K, V]
+    ) -> tuple[Changes[K, V], Casebase[K, V] | None]:
+        """Returns the changes and the snapshot they require, if any."""
+        snapshot = await storage.get_index() if self.reads else None
+        changes = await to_thread(self.compute, {} if snapshot is None else snapshot)
+
+        return changes, snapshot
+
+    async def run(self, storage: Storage[K, V]) -> Changes[K, V]:
+        """Plans and applies the changes, reading a fresh snapshot after a conflict."""
+
+        async def attempt() -> Changes[K, V]:
+            changes, snapshot = await self.plan(storage)
+
+            return await apply(storage, changes, snapshot)
+
+        return await retry_conflicts(attempt)
+
+
 async def replan[K, V, **P](
     plan: Callable[Concatenate[Casebase[K, V], P], Changes[K, V]],
     storage: Storage[K, V],
@@ -202,10 +237,6 @@ async def replan[K, V, **P](
         cbrkit.errors.Conflict: If the stored cases changed before every attempt to apply the changes.
     """
 
-    async def attempt() -> Changes[K, V]:
-        stored = await storage.get_index()
-        changes = await to_thread(plan, stored, *args, **kwargs)
+    planner = Planner[K, V](lambda stored: plan(stored, *args, **kwargs))
 
-        return await apply(storage, changes, stored)
-
-    return await retry_conflicts(attempt)
+    return await planner.run(storage)

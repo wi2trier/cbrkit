@@ -20,6 +20,7 @@ from ..typing import (
     Float,
     Selection,
     SimMap,
+    searches_storage,
 )
 from ._nested import NestedRetriever
 
@@ -238,6 +239,11 @@ class Blend[K, V, S: Float](Ranking, CbrFunc[K, V, float]):
     aggregator: PositionalAggregation = field(default_factory=Aggregator[int])
     default: float | None = 0.0
 
+    @property
+    def searches_storage(self) -> bool:
+        """Whether all the retrievers search their own storage."""
+        return all(map(searches_storage, self.retrievers))
+
     @override
     async def __call__(
         self, batches: Sequence[Batch[K, V]], /
@@ -297,6 +303,11 @@ class Distribute[K, V, S: Float](CbrFunc[K, V, S]):
     retriever: CbrFunc[K, V, S]
     executor: Executor | None = None
     concurrency: int = 32
+
+    @property
+    def searches_storage(self) -> bool:
+        """Whether the wrapped retriever searches its own storage."""
+        return searches_storage(self.retriever)
 
     @override
     async def __call__(

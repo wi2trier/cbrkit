@@ -13,6 +13,7 @@ An `Operation` is an explicit record of that function with its `definition`, `re
 and the flags `read_only` and `destructive` that mark the operations that write the case base
 and those that may replace or remove stored cases, both unless the limits of the system enforce a dry run.
 `request` is the argument model shared by execution and planning.
+`tool_signature` adapts a signature for a host, including one that resolves its system on each call.
 
 Example:
     >>> import asyncio
@@ -31,32 +32,42 @@ Example:
 """
 
 import inspect
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
+from types import GenericAlias, UnionType
 from typing import Annotated, Any, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
 
 from .._shared.docstrings import parse_docstring, with_signature
 from .._shared.family import Family, scope
-from .._shared.models import Runtime
 from ..errors import Refused
 from ..maintain import Maintainer
 from ..retain import Retainer
 from ..spec._cases import model_from_measure
-from ..typing import PairFunc
+from ..typing import Float, PairFunc
 from ._describe import Description
 from .core import Outcome, Plan, System
 
 __all__ = [
     "OPERATIONS",
+    "RETRIEVE",
     "Definition",
     "Method",
     "Operation",
+    "OperationResult",
     "operations",
     "plain",
+    "tool_signature",
 ]
+
+
+type OperationResult[K, V] = Outcome[K, V] | Outcome[int, V] | Description
+"""A case result, a revision indexed by solution position, or a description."""
+
+type _Annotation = type | GenericAlias | UnionType
+type _Request = BaseModel | Mapping[str, Any]
 
 
 class Method(Protocol):
@@ -67,17 +78,17 @@ class Method(Protocol):
 
     def __call__(
         self, *args: Any, **kwargs: Any
-    ) -> Coroutine[Any, Any, Outcome[Any, Any] | Description]: ...
+    ) -> Awaitable[OperationResult[Any, Any]]: ...
 
 
 type Planner = Retainer[Any, Any] | Maintainer[Any, Any]
 """What plans the changes that an operation writes."""
 
-type Planning = Callable[..., Coroutine[Any, Any, Plan[Any, Any]]]
+type Planning = Callable[..., Awaitable[Plan[Any, Any]]]
 """A method of `System` that plans the changes of an operation without writing them, bound to a system or not."""
 
 
-def _always(system: System[Any, Any]) -> bool:
+def _always[K, V](system: System[K, V]) -> bool:
     return True
 
 
@@ -124,50 +135,42 @@ class Definition:
         """The docstring of the method without its sections."""
         return parse_docstring(inspect.getdoc(self.method) or "")[0]
 
-    @property
-    def returns(self) -> type[BaseModel]:
-        """The model that the method declares as its result."""
-        return inspect.signature(self.method).return_annotation
-
-    @property
-    def outcome(self) -> bool:
-        """Whether the result is an `Outcome` of cases, and not a model of its own such as `Description`."""
-        return issubclass(self.returns, Outcome)
-
-    def parameters(self, types: Mapping[str, Any]) -> list[inspect.Parameter]:
-        """The parameters of the method without `self`, annotated with the descriptions of its arguments.
-
-        Args:
-            types: Types that replace the annotations of the parameters of their names,
-                optional ones if the parameter defaults to None.
-
-        Examples:
-            >>> from typing import get_args
-            >>> parameters = OPERATIONS[1].parameters({"query": dict})
-            >>> kind, field = get_args(parameters[0].annotation)
-            >>> kind, field.description
-            (dict | None, 'The query, attributes that are left out do not count.')
-        """
+    def _signature(
+        self,
+        types: Mapping[str, _Annotation],
+        outcome: type[BaseModel],
+        max_limit: int | None,
+    ) -> inspect.Signature:
+        """Specialize the method for the cases and keys of the host."""
+        method = inspect.signature(self.method)
         docs = parse_docstring(inspect.getdoc(self.method) or "")[1]
         parameters: list[inspect.Parameter] = []
 
-        for parameter in list(inspect.signature(self.method).parameters.values())[1:]:
-            kind: Any = types.get(parameter.name, parameter.annotation)
+        for parameter in list(method.parameters.values())[1:]:
+            name = parameter.name
+            kind = types.get(name, parameter.annotation)
 
-            if parameter.default is None and parameter.name in types:
+            if name in types and parameter.default is None:
                 kind = kind | None
 
-            parameters.append(
-                parameter.replace(
-                    annotation=Annotated[
-                        kind, Field(description=docs.get(parameter.name))
-                    ]
-                )
+            info = (
+                Field(description=docs.get(name), ge=1, le=max_limit)
+                if name == "limit"
+                else Field(description=docs.get(name))
+            )
+            parameters.append(parameter.replace(annotation=Annotated[kind, info]))
+
+        returns = method.return_annotation
+
+        if issubclass(returns, Outcome):
+            returns = create_model(
+                f"{self.name.title()}Outcome",
+                __base__=Outcome[int, JsonValue] if self.positions else outcome,
             )
 
-        return parameters
+        return inspect.Signature(parameters, return_annotation=returns)
 
-    def bind(self, system: System[Any, Any]) -> Operation:
+    def bind[K, V](self, system: System[K, V]) -> Operation[K, V]:
         """Bind to a system and its schema.
 
         Raises:
@@ -177,7 +180,7 @@ class Definition:
             raise Refused(f"The case base does not enable {self.name}")
 
         measure = system.specification.measure
-        typed = _typed(
+        signature, request = _schemas(
             _Shape(measure, id(measure), system.limits.max_limit, system.key_type)
         )[self.name]
         planner = None if self.planner is None else self.planner(system)
@@ -186,16 +189,19 @@ class Definition:
         return Operation(
             definition=self,
             system=system,
-            signature=typed.signature,
-            request=typed.request,
+            signature=signature,
+            request=request,
             read_only=read_only,
             destructive=not read_only and planner is not None and planner.destructive,
         )
 
 
+RETRIEVE = Definition(method=System.retrieve, ranks=True, hits=True)
+"""The retrieval operation, available on every configured system."""
+
 OPERATIONS: tuple[Definition, ...] = (
     Definition(method=System.describe),
-    Definition(method=System.retrieve, ranks=True, hits=True),
+    RETRIEVE,
     Definition(
         method=System.reuse,
         enabled=lambda system: system.reuser is not None,
@@ -233,7 +239,7 @@ OPERATIONS: tuple[Definition, ...] = (
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Operation:
+class Operation[K, V]:
     """An operation of a system, a typed async function that runs a method of `System`.
 
     Args:
@@ -247,7 +253,7 @@ class Operation:
     """
 
     definition: Definition
-    system: System[Any, Any]
+    system: System[K, V]
     signature: inspect.Signature
     request: type[BaseModel]
     read_only: bool
@@ -274,12 +280,10 @@ class Operation:
         return self.signature.return_annotation
 
     @property
-    def function(
-        self,
-    ) -> Callable[..., Coroutine[Any, Any, Outcome[Any, Any] | Description]]:
+    def function(self) -> Callable[..., Awaitable[OperationResult[K, V]]]:
         """A typed async function for hosts that derive their schemas from signatures."""
 
-        async def call(*args: Any, **kwargs: Any) -> Outcome[Any, Any] | Description:
+        async def call(*args: Any, **kwargs: Any) -> OperationResult[K, V]:
             return await self.run(self.signature.bind(*args, **kwargs).arguments)
 
         call.__name__ = call.__qualname__ = self.name
@@ -287,23 +291,23 @@ class Operation:
 
         return with_signature(call, self.signature)
 
-    def _arguments(self, request: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
-        return {
-            key: plain(value) for key, value in self.request.model_validate(request)
-        }
+    def arguments(self, request: _Request) -> dict[str, Any]:
+        """Validate a request and return the arguments of the system method."""
+        if not isinstance(request, self.request):
+            request = self.request.model_validate(request)
 
-    async def run(
-        self, request: BaseModel | Mapping[str, Any], /
-    ) -> Outcome[Any, Any] | Description:
+        return {key: plain(value) for key, value in request}
+
+    async def run(self, request: _Request, /) -> OperationResult[K, V]:
         """Validate a request and run the operation, returning its cases as stored."""
-        return await getattr(self.system, self.name)(**self._arguments(request))
+        return await getattr(self.system, self.name)(**self.arguments(request))
 
-    async def plan(self, request: BaseModel | Mapping[str, Any], /) -> Plan[Any, Any]:
+    async def plan(self, request: _Request, /) -> Plan[K, V]:
         """Validate a request and plan its changes for later application."""
         if self.definition.plan is None:
             raise Refused(f"{self.name} does not support planning")
 
-        arguments = self._arguments(request)
+        arguments = self.arguments(request)
         arguments.pop("dry_run", None)
 
         return await self.definition.plan(self.system, **arguments)
@@ -324,7 +328,7 @@ def plain(value: Any) -> Any:
 class _Shape:
     """Keep the measure alive and compare by identity, since measures can be unhashable."""
 
-    measure: PairFunc[Any, Any] = field(compare=False)
+    measure: PairFunc[Any, Float] = field(compare=False)
     ident: int
     max_limit: int
     key_type: type
@@ -333,39 +337,55 @@ class _Shape:
     )
 
 
-@dataclass(slots=True, frozen=True, kw_only=True)
-class _Typed:
-    """The typed signature and request model of an operation."""
-
-    signature: inspect.Signature
-    request: type[BaseModel]
+type _Schema = tuple[inspect.Signature, type[BaseModel]]
 
 
 @lru_cache(maxsize=32)
-def _typed(shape: _Shape) -> dict[str, _Typed]:
-    """Build the signatures once per measure, key type, maximum limit, and extension scope."""
-    stored = model_from_measure(shape.measure, stored=True)
-    types: dict[str, Any] = {
-        "query": model_from_measure(shape.measure),
-        # solutions are stored, so they may hold attributes without a measure
-        "solutions": list[Annotated[Any, Runtime(stored)]],
-        "limit": Annotated[int, Field(ge=1, le=shape.max_limit)],
-        "key": shape.key_type,
-        "uses": dict[
-            Annotated[Any, Runtime(shape.key_type)], Annotated[int, Field(ge=0)]
-        ],
-    }
-    outcome = cast(type[BaseModel], Outcome.__class_getitem__((shape.key_type, JsonValue)))
+def _schemas(shape: _Shape | None = None) -> dict[str, _Schema]:
+    """Build the operation schemas once per shape, using JSON objects before resolution."""
+    if shape is None:
+        query = stored = dict[str, JsonValue]
+        key = int | str
+        max_limit = None
+    else:
+        query = model_from_measure(shape.measure)
+        stored = model_from_measure(shape.measure, stored=True)
+        key = shape.key_type
+        max_limit = shape.max_limit
 
-    return {
-        definition.name: _signature(
-            definition, types, Outcome[int, JsonValue] if definition.positions else outcome
+    types: dict[str, _Annotation] = {
+        "query": query,
+        "solutions": GenericAlias(list, stored),
+        "key": key,
+        "uses": GenericAlias(
+            dict, (str if shape is None else key, Annotated[int, Field(ge=0)])
+        ),
+    }
+    outcome = cast(type[BaseModel], Outcome.__class_getitem__((key, JsonValue)))
+    schemas: dict[str, _Schema] = {}
+
+    for definition in OPERATIONS:
+        signature = definition._signature(types, outcome, max_limit)
+        fields: dict[str, Any] = {
+            name: (
+                parameter.annotation,
+                ...
+                if parameter.default is inspect.Parameter.empty
+                else parameter.default,
+            )
+            for name, parameter in signature.parameters.items()
+        }
+        request = create_model(
+            f"{definition.name.title()}Request",
+            __config__=ConfigDict(extra="forbid", frozen=True),
+            **fields,
         )
-        for definition in OPERATIONS
-    }
+        schemas[definition.name] = signature, request
+
+    return schemas
 
 
-def operations(system: System[Any, Any]) -> list[Operation]:
+def operations[K, V](system: System[K, V]) -> list[Operation[K, V]]:
     """The operations that a system enables, typed with the models of the cases of its configuration.
 
     An operation is enabled if the system has the phase that it runs, and for retain and maintain a storage that it can write.
@@ -381,30 +401,38 @@ def operations(system: System[Any, Any]) -> list[Operation]:
     ]
 
 
-def _signature(
-    definition: Definition, types: Mapping[str, Any], outcome: type[BaseModel]
-) -> _Typed:
-    """The typed signature of a method of `System` without its `self`."""
-    parameters = definition.parameters(types)
-    # an operation that declares no outcome of cases returns its own model
-    returns = (
-        create_model(f"{definition.name.title()}Outcome", __base__=outcome)
-        if definition.outcome
-        else definition.returns
-    )
-    fields: dict[str, Any] = {
-        parameter.name: (
-            parameter.annotation,
-            ... if parameter.default is inspect.Parameter.empty else parameter.default,
-        )
-        for parameter in parameters
-    }
+def tool_signature[K, V](
+    operation: Operation[K, V] | Definition,
+    /,
+    *,
+    first: inspect.Parameter | None = None,
+    **defaults: bool,
+) -> inspect.Signature:
+    """Adapt an operation for a host that overrides defaults or resolves the system on each call.
 
-    return _Typed(
-        signature=inspect.Signature(parameters, return_annotation=returns),
-        request=create_model(
-            f"{definition.name.title()}Request",
-            __config__=ConfigDict(extra="forbid", frozen=True),
-            **fields,
-        ),
+    Args:
+        operation: A bound operation, or a definition whose cases are JSON objects
+            until the resolved system validates them.
+        first: The parameter that names the case base for the resolver.
+        **defaults: Defaults for flags such as `explain` and `dry_run` where present.
+
+    Examples:
+        >>> first = inspect.Parameter("path", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=str)
+        >>> signature = tool_signature(RETRIEVE, first=first, explain=True)
+        >>> call = signature.bind("cars", key="1")
+        >>> call.apply_defaults()
+        >>> call.arguments
+        {'path': 'cars', 'query': None, 'key': '1', 'limit': None, 'explain': True}
+    """
+    if isinstance(operation, Operation):
+        signature = operation.signature
+    else:
+        signature, _ = _schemas()[operation.name]
+
+    parameters = [] if first is None else [first]
+    parameters.extend(
+        parameter.replace(default=defaults[name]) if name in defaults else parameter
+        for name, parameter in signature.parameters.items()
     )
+
+    return signature.replace(parameters=parameters)

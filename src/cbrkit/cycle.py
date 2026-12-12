@@ -5,13 +5,14 @@ an asynchronous function takes a `cbrkit.typing.Batch` of a casebase and a query
 and returns the `cbrkit.typing.Selection` of the cases it keeps with their scores,
 so any of them can follow any other, for instance a reranker after a retriever
 or a reviser after a reuser.
-Each function works on the cases its predecessor kept, and the result records one step per function.
+Each function works on the cases its predecessor kept.
+`run` records one step per function, while `run_query` keeps only the last result and skips the metadata.
 A `cbrkit.retain.Retainer` closes the cycle by storing the cases that reach it,
 but it only plans changes of a storage and is no step, see `cbrkit.system.System.cycle`,
 and neither is the maintenance of the whole case base, see `cbrkit.maintain`.
 Cases and queries are of the same type, split into problem and solution if they are `cbrkit.typing.Case`s.
 
-`run` is the one engine: it awaits the functions one after another,
+`run` and `run_query` await the functions one after another,
 and the pure ones, such as `cbrkit.retrieve.Retriever`, compute in a worker thread,
 from which measures that embed or generate await their models on the event loop of the run.
 `run_query` runs one query, and `run_sync` and `run_query_sync` are `cbrkit.aio.run_sync` around them for synchronous code.
@@ -35,7 +36,7 @@ Example:
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from timeit import default_timer
 
 from .aio import run_sync as _run_sync
@@ -52,8 +53,19 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+type _History[Q, T] = tuple[Sequence[Q], list[Step[Q, T]]]
 
-async def _casebase[K, V](source: CaseSource[K, V]) -> Casebase[K, V]:
+
+async def _prepare[K, V, S: Float](
+    source: CaseSource[K, V], funcs: Sequence[CbrFunc[K, V, S]]
+) -> Casebase[K, V]:
+    if not funcs:
+        raise ValueError("At least one function is required")
+
+    for func in funcs:
+        if not callable(func):
+            raise TypeError(f"{get_name(func)} is not a function of the cycle")
+
     if source is None:
         return Unbounded()
 
@@ -80,45 +92,60 @@ async def run[Q, K, V, S: Float](
         ValueError: If no function is given.
         TypeError: If a function is not callable, such as a `cbrkit.retain.Retainer`.
     """
-    if not funcs:
-        raise ValueError("At least one function is required")
+    casebase = await _prepare(source, funcs)
+    keys: list[Q] = []
+    batches: list[Batch[K, V]] = []
 
-    for func in funcs:
-        if not callable(func):
-            raise TypeError(f"{get_name(func)} is not a function of the cycle")
+    for key, query in queries.items():
+        keys.append(key)
+        batches.append(Batch(casebase, query))
 
-    casebase = await _casebase(source)
-    batches = {key: Batch(casebase, query) for key, query in queries.items()}
     steps: list[Step[Q, QueryResult[K, V, S]]] = []
     start = default_timer()
+    await _run(batches, funcs, (keys, steps))
+
+    return Result(steps=tuple(steps), duration=default_timer() - start)
+
+
+async def _run[Q, K, V, S: Float](
+    batches: list[Batch[K, V]],
+    funcs: Sequence[CbrFunc[K, V, S]],
+    history: _History[Q, QueryResult[K, V, S]] | None = None,
+) -> list[QueryResult[K, V, S]]:
+    """Runs the phases, recording their results and metadata only when requested."""
+    results: list[QueryResult[K, V, S]] = []
+    count = len(funcs)
 
     for i, func in enumerate(funcs, start=1):
-        logger.info("Running %s (%d/%d)", get_name(func), i, len(funcs))
-        step_start = default_timer()
-        outputs = await func(list(batches.values()))
-        results: dict[Q, QueryResult[K, V, S]] = {
-            key: QueryResult(
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("Running %s (%d/%d)", get_name(func), i, count)
+
+        step_start = default_timer() if history is not None else 0
+        outputs = await func(batches)
+        results = [
+            QueryResult(
                 query=query,
                 # cases without a score are dropped, so filtering functions shrink the casebase
                 casebase={case_key: cases[case_key] for case_key in similarities},
                 similarities=similarities,
             )
-            for (key, (_, query)), (cases, similarities) in zip(
-                batches.items(), outputs, strict=True
-            )
-        }
-        steps.append(
-            Step(
-                outputs=results,
-                metadata=get_metadata(func),
-                duration=default_timer() - step_start,
-            )
-        )
-        batches = {
-            key: Batch(entry.casebase, entry.query) for key, entry in results.items()
-        }
+            for (_, query), (cases, similarities) in zip(batches, outputs, strict=True)
+        ]
 
-    return Result(steps=tuple(steps), duration=default_timer() - start)
+        if history is not None:
+            keys, steps = history
+            steps.append(
+                Step(
+                    outputs=dict(zip(keys, results, strict=True)),
+                    metadata=get_metadata(func),
+                    duration=default_timer() - step_start,
+                )
+            )
+
+        if i < count:
+            batches = [Batch(entry.casebase, entry.query) for entry in results]
+
+    return results
 
 
 def run_sync[Q, K, V, S: Float](
@@ -169,7 +196,10 @@ async def run_query[K, V, S: Float](
     Raises:
         ValueError: If no function is given.
     """
-    return (await run(source, {0: query}, *funcs))[0]
+    casebase = await _prepare(source, funcs)
+    [result] = await _run([Batch(casebase, query)], funcs)
+
+    return result
 
 
 def run_query_sync[K, V, S: Float](

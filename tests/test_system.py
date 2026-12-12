@@ -4,7 +4,7 @@ import asyncio
 import io
 import itertools
 from collections.abc import Collection, Sequence
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, ClassVar
@@ -590,6 +590,26 @@ def test_planned_changes_are_applied_as_planned_unless_the_cases_changed():
         asyncio.run(system.apply(plan))
 
 
+async def test_automatic_writes_recompute_changes_after_a_conflict() -> None:
+    class Concurrent(cbrkit.indexable.InMemory[int, str]):
+        async def patch_index(
+            self, patch: cbrkit.typing.Patch[int, str], /
+        ) -> Sequence[int]:
+            if patch.expected == {0: "a"}:
+                await super().patch_index(cbrkit.typing.Patch(add=["b"], expected=None))
+
+            return await super().patch_index(patch)
+
+    system = System(
+        storage=Concurrent({0: "a"}, key_type=int),
+        retriever=cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality()),
+    )
+    changes = (await system.forget(bool, reason="Expired")).changes
+
+    assert changes is not None and changes.applied
+    assert [item.key for item in changes.items] == [0, 1]
+
+
 async def test_plan_cannot_be_redirected_or_replayed_after_cancellation() -> None:
     class Cancelled(cbrkit.indexable.InMemory[int, str]):
         async def patch_index(
@@ -739,13 +759,31 @@ class Unreadable:
         return [len(self.added) + 1]
 
 
+@dataclass(slots=True, frozen=True)
+class Search[K]:
+    searches_storage: ClassVar[bool] = True
+    key: K
+
+    async def __call__(
+        self,
+        batches: Sequence[cbrkit.typing.Batch[K, str]],
+    ) -> Sequence[cbrkit.typing.Selection[K, str]]:
+        return [
+            cbrkit.typing.Selection({self.key: "indexed"}, {self.key: 0.9})
+            for _ in batches
+        ]
+
+
 def test_a_searching_retriever_reads_only_its_hits_from_the_storage():
     storage = Unreadable({0: "a", 1: "b"})
-
-    async def search(
-        batches: Sequence[cbrkit.typing.Batch[int, str]],
-    ) -> Sequence[cbrkit.typing.Selection[int, str]]:
-        return [cbrkit.typing.Selection({1: "b"}, {1: 0.9}) for _ in batches]
+    search = cbrkit.retrieve.Fuse(
+        retrievers=[
+            Search(1),
+            cbrkit.retrieve.Blend(
+                retrievers=[cbrkit.retrieve.Distribute(retriever=Search(1))]
+            ),
+        ]
+    )
 
     system = System(
         storage=storage,
@@ -755,24 +793,81 @@ def test_a_searching_retriever_reads_only_its_hits_from_the_storage():
             measure=cbrkit.sim.generic.Equality(),
         ),
         retainer=cbrkit.retain.Retainer(),
-        searches_storage=True,
     )
-    retrieved = asyncio.run(system.retrieve("q"))
-    cycled = asyncio.run(system.cycle("q"))
-
+    retrieved = asyncio.run(system.retrieve("q", explain=True))
+    cycled = asyncio.run(system.cycle("q", explain=True))
     keyed = asyncio.run(system.retrieve(key=0))
 
     assert [(hit.key, hit.value) for hit in retrieved.hits] == [(1, "b")]
+    assert retrieved.hits[0].explanation is None
     assert [hit.key for hit in keyed.hits] == [1]
     assert [(hit.key, hit.value) for hit in cycled.hits] == [(1, "bq")]
+    assert cycled.hits[0].explanation is not None
     assert (
         storage.added == ["bq"]
         and cycled.changes is not None
         and cycled.changes.applied
     )
 
-    with pytest.raises(ValueError, match="configuration"):
-        asyncio.run(system.retrieve("q", explain=True))
+
+def test_unranked_storage_search_reranks_before_limiting() -> None:
+    class Candidates:
+        searches_storage: ClassVar[bool] = True
+
+        async def __call__(
+            self, batches: Sequence[cbrkit.typing.Batch[int, str]], /
+        ) -> list[cbrkit.typing.Selection[int, str]]:
+            return [
+                cbrkit.typing.Selection({0: "a", 1: "b"}, {0: 0.9, 1: 0.8})
+                for _ in batches
+            ]
+
+    system = System(
+        storage=Unreadable({0: "a", 1: "b"}),
+        retriever=cbrkit.retrieve.Distribute(retriever=Candidates()),
+        reuser=cbrkit.reuse.Reuser(
+            adaptation=cbrkit.adapt.generic.Null(),
+            measure=cbrkit.sim.generic.Equality(),
+            limit=None,
+        ),
+    )
+
+    for retriever in (
+        system.retriever,
+        cbrkit.retrieve.Fuse(retrievers=[Candidates()]),
+        cbrkit.retrieve.Blend(retrievers=[Candidates()]),
+    ):
+        search = replace(system, retriever=retriever)
+        assert [hit.key for hit in asyncio.run(search.reuse("b", limit=1)).hits] == [1]
+
+    storage = cbrkit.indexable.InMemory({1: "b"}, key_type=int)
+    stale = System(storage=storage, retriever=Candidates())
+    assert [hit.key for hit in asyncio.run(stale.retrieve("q", limit=1)).hits] == [1]
+
+
+def test_unlimited_local_retrieval_reranks_before_limiting() -> None:
+    system = System(
+        storage=cbrkit.indexable.InMemory({0: "a", 1: "b"}, key_type=int),
+        retriever=cbrkit.retrieve.Retriever(
+            measure=lambda case, query: float(case == "a")
+        ),
+        reuser=cbrkit.reuse.Reuser(
+            adaptation=cbrkit.adapt.generic.Null(),
+            measure=cbrkit.sim.generic.Equality(),
+        ),
+    )
+
+    assert [hit.key for hit in asyncio.run(system.reuse("b", limit=1)).hits] == [1]
+
+
+def test_mixed_retrievers_receive_the_stored_cases() -> None:
+    local = cbrkit.retrieve.Retriever(measure=cbrkit.sim.generic.Equality())
+    system = System(
+        storage=cbrkit.indexable.InMemory({0: "a", 1: "b"}, key_type=int),
+        retriever=cbrkit.retrieve.Fuse(retrievers=[Search(1), local]),
+    )
+
+    assert {hit.key for hit in asyncio.run(system.retrieve("a")).hits} == {0, 1}
 
 
 def test_retain_and_maintain_keep_the_groups_of_a_partition_apart():
@@ -841,31 +936,63 @@ def test_the_limit_bounds_the_cost_and_explanations_use_the_scoring_measure():
         System.from_config(config(), cbrkit.indexable.InMemory(CASES, key_type=int)),
         reuser=cbrkit.reuse.Reuser(
             adaptation=lambda case, query: seen.append(case) or case,
-            measure=cbrkit.sim.generic.Equality(),
+            measure=cbrkit.sim.AttributeValue(
+                attributes={"price": cbrkit.sim.generic.Equality()},
+                aggregator=cbrkit.sim.Aggregator(weights={"price": 7}),
+            ),
         ),
     )
     query = {"price": 18.0, "fuel": "diesel"}
 
-    asyncio.run(system.reuse(query, limit=1))
+    reused = asyncio.run(system.reuse(query, limit=1, explain=True)).hits[0].explanation
     explained = asyncio.run(system.retrieve(query, explain=True)).hits[0].explanation
 
     assert len(seen) == 1
+    assert reused is not None and reused.attributes["price"].weight == 7
     assert explained is not None and set(explained.attributes) == {"price", "fuel"}
 
     with pytest.raises(cbrkit.errors.Refused, match="at least 1"):
         asyncio.run(system.retrieve(query, limit=0))
 
 
-def test_explaining_without_a_configuration_fails_before_the_search():
-    async def search(batches):
-        raise RuntimeError("searched")
-
+def test_explanations_use_the_source_problem_of_split_cases() -> None:
+    query = cbrkit.typing.Case(problem={"price": 18.0})
+    case = cbrkit.typing.Case(problem={"price": 20.0}, solution="buy")
     system = System(
-        storage=cbrkit.indexable.InMemory(CASES, key_type=int), retriever=search
+        storage=cbrkit.indexable.InMemory({0: case}, key_type=int),
+        retriever=cbrkit.retrieve.Retriever(measure=MEASURE),
+        reuser=cbrkit.reuse.Reuser(
+            adaptation=lambda case, query: case, measure=MEASURE
+        ),
     )
+    [hit] = asyncio.run(system.reuse(query, explain=True)).hits
 
-    with pytest.raises(ValueError, match="no configuration"):
-        asyncio.run(system.retrieve({"price": 1.0}, explain=True))
+    assert hit.value.problem == query.problem
+    assert hit.explanation is not None
+    assert hit.explanation.attributes["price"].case == 20.0
+    assert hit.explanation.attributes["price"].query == 18.0
+
+
+type _PriceCase = dict[str, float] | cbrkit.typing.Case[dict[str, float], str]
+
+
+def test_reuse_explains_the_adapted_problem_when_creating_a_split_case() -> None:
+    system = System(
+        storage=cbrkit.indexable.InMemory[int, _PriceCase](
+            {0: {"price": 20.0}}, key_type=int
+        ),
+        retriever=cbrkit.retrieve.Retriever(measure=MEASURE),
+        reuser=cbrkit.reuse.Reuser(
+            adaptation=lambda case, query: cbrkit.typing.Case(
+                problem=cbrkit.typing.problem(query), solution="buy"
+            ),
+            measure=MEASURE,
+        ),
+    )
+    [hit] = asyncio.run(system.reuse({"price": 18.0}, explain=True)).hits
+
+    assert hit.explanation is not None
+    assert hit.explanation.attributes["price"].case == 18.0
 
 
 def test_operations_serialize_stored_cases_that_do_not_fit_the_model():
@@ -955,10 +1082,7 @@ def test_a_key_finds_a_stored_case_of_its_key_type(tmp_path: Path):
             a, b = uuid4(), uuid4()
             await cbrkit.indexable.put_index(storage, {a: "a", b: "b"})
 
-            async def search(batches):
-                return [cbrkit.typing.Selection({b: "b"}, {b: 0.9}) for _ in batches]
-
-            system = System(storage=storage, retriever=search, searches_storage=True)
+            system = System(storage=storage, retriever=Search(b))
             keys = [hit.key for hit in (await system.retrieve(key=a)).hits]
 
             return [keys, b]
@@ -1046,8 +1170,10 @@ def test_a_cache_drops_case_bases_as_their_vectors_grow():
 def test_loaded_case_bases_compute_the_query_schema_once():
     loaded = cbrkit.system.load({"cars.json": b'[{"price": 1.0}, {"price": 2.0}]'})
     schema = loaded.query_schema()
+    properties = schema["properties"]
 
-    assert "price" in schema["properties"]
+    assert isinstance(properties, dict)
+    assert "price" in properties
     assert loaded.query_schema() is schema
 
 

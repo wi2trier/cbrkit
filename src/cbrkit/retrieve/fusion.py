@@ -9,7 +9,7 @@ from .._shared.fusion import RRF_K
 from .._util import fuse_rankings
 from ..model import Hit
 from ..schema import serializable
-from ..typing import Batch, CbrFunc, Float, Selection
+from ..typing import Batch, CbrFunc, Float, Selection, searches_storage
 from ._nested import NestedRetriever
 
 __all__ = ["Fuse", "fuse"]
@@ -96,6 +96,11 @@ class Fuse[K, V, S: Float = float](Ranking, CbrFunc[K, V, float]):
     retrievers: Sequence[NestedRetriever[K, V, S]]
     weights: Sequence[float] | None = None
     k: int = RRF_K
+
+    @property
+    def searches_storage(self) -> bool:
+        """Whether all the retrievers search their own storage."""
+        return all(map(searches_storage, self.retrievers))
 
     @override
     async def __call__(

@@ -6,8 +6,8 @@ The cases are of any type, so a host builds a system for its own records directl
 and `cbrkit.retain.Retainer.partition` and `cbrkit.maintain.Maintainer.partition` keep groups of cases apart,
 such as the runs that passed and those that failed on the same task.
 It reads only the cases of the hits with `get_cases` if the retriever searches the storage itself, such as `cbrkit.indexable.PgvectorRetriever`.
-`System.from_config` builds the phases from the sections of a `cbrkit.spec.Config`,
-which explanations by measure and `operations` need.
+`System.from_config` builds the phases from the sections of a `cbrkit.spec.Config`, which `operations` needs.
+Explanations use the measure of the phase that scored the hits, even in a system built directly from its phases.
 Its methods are `describe`, which tells a caller the attributes of the case base with their measures, weights, values, and ranges (`Description`),
 the four phases retrieve, reuse, revise, and retain, the whole cycle,
 and the maintenance of the case base outside the cycle.
@@ -76,16 +76,20 @@ from ._describe import Attribute, Description
 from ._loaded import CaseBaseCache, Files, Loaded, load
 from ._operations import (
     OPERATIONS,
+    RETRIEVE,
     Definition,
     Method,
     Operation,
+    OperationResult,
     operations,
     plain,
+    tool_signature,
 )
 from .core import Outcome, Plan, System
 
 __all__ = [
     "OPERATIONS",
+    "RETRIEVE",
     "Attribute",
     "CaseBaseCache",
     "Definition",
@@ -94,10 +98,12 @@ __all__ = [
     "Loaded",
     "Method",
     "Operation",
+    "OperationResult",
     "Outcome",
     "Plan",
     "System",
     "load",
     "operations",
     "plain",
+    "tool_signature",
 ]

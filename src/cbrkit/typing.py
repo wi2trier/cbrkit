@@ -21,6 +21,7 @@ and `Case` splits a case into a problem and a solution.
   with the capabilities `WeightedPoolingFunc`, `ColumnPoolingFunc`, and `WeightedAggregatorFunc`.
 - The cycle: `CbrFunc` is every phase, a function of `Batch`es that returns `Selection`s,
   run on a `CaseSource`.
+  A `StorageSearch` can search its own storage.
 - Storage: `Index` and `Storage` hold the cases,
   `Patch` is one mutation of a `Storage`,
   and `Add`, `Update`, and `Remove` are the changes with their reasons that planners turn into patches, any of them an `Edit`.
@@ -101,11 +102,13 @@ __all__ = [
     "SimSeq",
     "SparseVector",
     "Storage",
+    "StorageSearch",
     "Unbounded",
     "Update",
     "WeightedAggregatorFunc",
     "WeightedPoolingFunc",
     "problem",
+    "searches_storage",
     "solution",
     "with_solution",
 ]
@@ -549,6 +552,21 @@ class CbrFunc[K, V, S: Float = float](Protocol):
     ) -> Sequence[Selection[K, V, S]]:
         """Returns the cases that the function keeps for every batch with their scores, in the order of the batches."""
         ...
+
+
+@runtime_checkable
+class StorageSearch(Protocol):
+    """A retriever that can search its own storage given an `Unbounded` case base."""
+
+    @property
+    def searches_storage(self) -> bool:
+        """Whether the retriever can find cases without receiving them in the batch."""
+        ...
+
+
+def searches_storage[K, V, S: Float](retriever: CbrFunc[K, V, S]) -> bool:
+    """Whether a system can pass `Unbounded` and fetch just the hits of the retriever."""
+    return isinstance(retriever, StorageSearch) and retriever.searches_storage
 
 
 class Index[K, V](Protocol):

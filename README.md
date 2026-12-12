@@ -184,10 +184,12 @@ Retrieval, reuse, retain, and maintenance inherit the problem measure unless the
 Revision always declares its own measure of solution quality.
 Custom measures serialize like built-in ones once they are `cbrkit.schema.serializable` and the sidecar is read with `cbrkit.schema.extend(spec.Config, Family("measure", (MyMeasure,)))`.
 
-Applications that serve case bases of their users load files in memory with `cbrkit.system.load` and build a `cbrkit.system.System` from the result with `System.from_loaded`, which bound the size and cost with `cbrkit.spec.Limits`, inject their own embedders and language models, and keep loaded case bases and their embeddings in a `cbrkit.system.CaseBaseCache`.
+Applications can load user files in memory with `cbrkit.system.load` and create a system with `System.from_loaded`.
+The host can cap request costs with `cbrkit.spec.Limits`, supply its own embedders and language models, and share loaded cases and their embeddings through a `cbrkit.system.CaseBaseCache`.
 The `Loaded` record holds the cases, the schema of their queries, and the system for as long as it is cached.
 A `System` needs no specification for cases of your own: `System(storage=..., retriever=..., retainer=cbrkit.retain.Retainer(measure=..., duplicate=0.95, partition=lambda run: run.solution.passed))` returns typed outcomes whose hits hold your records, and the `partition` keeps passed and failed runs of the same task from replacing each other.
-Set `searches_storage` if a retriever that wraps a storage retriever, such as a `cbrkit.retrieve.Fuse` of them, searches the storage itself, so no request reads the whole storage but only the cases of the hits with `get_cases`.
+Retrievers that search their own storage declare `searches_storage = True`, so the system reads only the hits with `get_cases`.
+`Fuse` and `Blend` propagate this capability when every retriever searches its own storage.
 
 The `cli` extra runs the same steps without code, every command reads a JSON request (inline, `@file`, or `-` for stdin) and prints its outcome as JSON:
 
