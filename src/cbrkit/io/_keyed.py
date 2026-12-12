@@ -1,6 +1,6 @@
 """Records keyed by a field or by position."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from .._util import sorted_keys
@@ -11,14 +11,14 @@ from ._plain import mapping
 __all__ = ["check_positions", "keyed", "record", "records", "unique_keys"]
 
 
-def unique_keys(values: Iterable[Any]) -> dict[Any, int]:
+def unique_keys[K](values: Iterable[K]) -> dict[K, int]:
     """The position of each key value, which must be neither null nor repeated nor unhashable.
 
     Examples:
         >>> unique_keys(["a", "b"])
         {'a': 0, 'b': 1}
     """
-    positions: dict[Any, int] = {}
+    positions: dict[K, int] = {}
 
     for position, value in enumerate(values):
         if value is None:
@@ -55,7 +55,9 @@ def keyed[T](rows: Iterable[T], key_column: str | None) -> dict[Any, T]:
     return dict(zip(unique_keys(values), items, strict=True))
 
 
-def record(casebase: Mapping[Any, Any], key: Any, key_column: str | None) -> Any:
+def record[K, V](
+    casebase: Casebase[K, V], key: K, key_column: str | None
+) -> V | dict[str, Any]:
     """The case of a key, with the key in the key field."""
     return (
         casebase[key]
@@ -64,7 +66,7 @@ def record(casebase: Mapping[Any, Any], key: Any, key_column: str | None) -> Any
     )
 
 
-def check_positions(keys: Sequence[Any]) -> None:
+def check_positions[K](keys: Sequence[K]) -> None:
     """Refuses cases keyed by position whose keys in file order are not 0 to n-1, since reading the file renumbers them."""
     if keys != list(range(len(keys))):
         raise Refused(
@@ -73,7 +75,9 @@ def check_positions(keys: Sequence[Any]) -> None:
         )
 
 
-def records(casebase: Casebase[Any, Any], key_column: str | None) -> list[Any]:
+def records[K, V](
+    casebase: Casebase[K, V], key_column: str | None
+) -> list[V | dict[str, Any]]:
     """The cases in key order, with their keys in the key field."""
     keys = sorted_keys(casebase)
 

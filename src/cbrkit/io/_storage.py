@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import Any, override
+from typing import Any, cast, override
 from uuid import uuid7
 from weakref import WeakValueDictionary
 
@@ -19,16 +19,16 @@ from ..errors import Conflict, Refused
 from ..helpers import frozendict
 from ..limits import Limits
 from ..typing import Casebase, FilePath, Patch, Storage
-from ._casebase import Source, file_contents, load, load_files
+from ._casebase import FileKey, Source, file_contents, load, load_files
 from ._keyed import check_positions
 from ._tabular import patch_records
 
 __all__ = ["FileStorage", "render"]
 
 
-def _plan(
-    source: Source, stored: Casebase[Any, Any], patch: Patch[Any, Any]
-) -> Writes[Any, Any]:
+def _plan[V](
+    source: Source, stored: Casebase[Any, V], patch: Patch[Any, V]
+) -> Writes[FileKey, V]:
     """The cases that a mutation writes, the keys that it deletes, and the keys of the added cases, see `plan_patch`.
 
     New cases get the next positions or integers of a record file, new UUIDv7 strings for string keys,
@@ -44,9 +44,9 @@ def _plan(
     )
 
 
-def _after(
-    source: Source, stored: Casebase[Any, Any], writes: Writes[Any, Any]
-) -> frozendict[Any, Any]:
+def _after[V](
+    source: Source, stored: Casebase[FileKey, V], writes: Writes[FileKey, V]
+) -> frozendict[FileKey, V]:
     """The cases once the writes are applied, renumbered if keyed by position, as reading the file renumbers them after a removal.
 
     Raises:
@@ -67,11 +67,11 @@ def _after(
     return frozendict.adopt(dict(enumerate(cases[key] for key in sorted_keys(cases))))
 
 
-def _contents(
+def _contents[V](
     path: Path,
     source: Source,
-    stored: Casebase[Any, Any],
-    writes: Writes[Any, Any],
+    stored: Casebase[Any, V],
+    writes: Writes[FileKey, V],
     original: bytes | None,
     limits: Limits = Limits(),
 ) -> dict[Path, bytes | None]:
@@ -107,11 +107,11 @@ def _contents(
     return file_contents(path, source, cases)
 
 
-def render(
+def render[K: FileKey, V](
     path: FilePath,
     source: Source,
-    stored: Casebase[Any, Any],
-    patch: Patch[Any, Any],
+    stored: Casebase[K, V],
+    patch: Patch[K, V],
     original: bytes | None = None,
 ) -> dict[Path, bytes | None]:
     """The contents of the files that applying a patch to a case base would write, None for a deleted file.
@@ -172,7 +172,7 @@ def _stamp(path: Path) -> _Stamp:
 
 
 @dataclass(slots=True, eq=False)
-class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
+class FileStorage[K: FileKey = Any, V = Any](SnapshotIndex[K, V], Storage[K, V]):
     """The single case base file of a specification as a storage, in a writable format that is no folder.
 
     It reloads the cases whenever the stamp of the file, its modification time and size, changed,
@@ -209,7 +209,7 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
     path: Path
     source: Source
     limits: Limits = Limits()
-    _snapshot: tuple[_Stamp, frozendict[Any, Any]] | None = field(
+    _snapshot: tuple[_Stamp, frozendict[K, V]] | None = field(
         default=None, init=False, repr=False
     )
     _lock: Lock = field(init=False, repr=False)
@@ -222,11 +222,11 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
 
     @property
     @override
-    def key_type(self) -> type[int | str]:
+    def key_type(self) -> type[K]:
         """The type of the keys of the case base."""
-        return self.source.keys
+        return cast(type[K], self.source.keys)
 
-    def _current(self) -> tuple[_Stamp, frozendict[Any, Any]]:
+    def _current(self) -> tuple[_Stamp, frozendict[K, V]]:
         """The stamp and the cases of the file, loaded again if it changed, which needs the lock."""
         stamp = _stamp(self.path)
 
@@ -240,16 +240,16 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
 
         return self._snapshot
 
-    def _read(self) -> Casebase[Any, Any]:
+    def _read(self) -> Casebase[K, V]:
         with self._lock:
             return self._current()[1]
 
     @override
-    async def get_index(self) -> Casebase[Any, Any]:
+    async def get_index(self) -> Casebase[K, V]:
         """The current cases."""
         return await anyio.to_thread.run_sync(self._read)
 
-    def _patch(self, patch: Patch[Any, Any]) -> Sequence[Any]:
+    def _patch(self, patch: Patch[K, V]) -> Sequence[K]:
         with self._lock:
             stamp, stored = self._current()
             writes = _plan(self.source, stored, patch)
@@ -274,10 +274,10 @@ class FileStorage(SnapshotIndex[Any, Any], Storage[Any, Any]):
 
             self._snapshot = None
 
-        return writes.keys
+        return cast(Sequence[K], writes.keys)
 
     @override
-    async def patch_index(self, patch: Patch[Any, Any], /) -> Sequence[Any]:
+    async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
         """Insert, replace, delete, and add cases as one mutation, the keys of the added cases as the next positions or integers, or new UUIDv7 strings."""
         if patch.empty:
             return []

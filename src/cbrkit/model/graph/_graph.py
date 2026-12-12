@@ -8,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     GetCoreSchemaHandler,
+    JsonValue,
     PlainSerializer,
     model_validator,
 )
@@ -60,7 +61,7 @@ class SerializedEdge[K: Hashable, E](BaseModel):
 
 
 @singledispatch
-def dump_value(value: object) -> object:
+def dump_value(value: Any) -> Any:
     """The value of a graph as pydantic serializes it, which a class that pydantic would dump field by field registers its own form for."""
     return value
 
@@ -231,23 +232,23 @@ class Graph[K: Hashable, N, E, G]:
             ValueError: Duplicate node key 'a'
         """
         return cls(
-            nodes=_index("node", nodes),
-            edges=_index("edge", edges),
+            nodes=_index("node", ((node.key, node) for node in nodes)),
+            edges=_index("edge", ((edge.key, edge) for edge in edges)),
             value=value,
         )
 
 
-def _index[V: Node[Any, Any] | Edge[Any, Any, Any]](
-    kind: str, elements: Iterable[V]
-) -> frozendict[Any, V]:
+def _index[K: Hashable, V](
+    kind: GraphElementType, elements: Iterable[tuple[K, V]]
+) -> frozendict[K, V]:
     """The elements by their keys."""
-    index: dict[Any, V] = {}
+    index: dict[K, V] = {}
 
-    for element in elements:
-        if element.key in index:
-            raise ValueError(f"Duplicate {kind} key {element.key!r}")
+    for key, element in elements:
+        if key in index:
+            raise ValueError(f"Duplicate {kind} key {key!r}")
 
-        index[element.key] = element
+        index[key] = element
 
     return frozendict(index)
 
@@ -279,8 +280,8 @@ def _load[K: Hashable, N, E, G](
     return Graph(nodes=nodes, edges=edges, value=graph_converter(g.value))
 
 
-def to_dict[N, E, G](
-    g: Graph[Any, N, E, G],
+def to_dict[K: Hashable, N, E, G](
+    g: Graph[K, N, E, G],
     *,
     node_converter: ConversionFunc[N, Any] = identity,
     edge_converter: ConversionFunc[E, Any] = identity,
@@ -303,7 +304,7 @@ def to_dict[N, E, G](
 
 
 def from_dict[N, E, G](
-    data: object,
+    data: Any,
     *,
     node_converter: ConversionFunc[Any, N] = identity,
     edge_converter: ConversionFunc[Any, E] = identity,
@@ -322,7 +323,7 @@ def from_dict[N, E, G](
     )
 
 
-def from_json[N, E, G](
+def from_json[N = JsonValue, E = JsonValue, G = JsonValue](
     data: str | bytes,
     *,
     node_converter: ConversionFunc[Any, N] = identity,

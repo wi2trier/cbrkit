@@ -428,7 +428,7 @@ def from_bpmn(document: bpmn.Definitions) -> BpmnGraph:
 dump_value.register(bpmn.Definitions, _bpmn_record)
 
 
-def bpmn_document(graph: BpmnGraph) -> bpmn.Definitions:
+def bpmn_document[N, E, G](graph: Graph[str, N, E, G]) -> bpmn.Definitions:
     """The BPMN 2.0 document a graph was constructed from by `from_bpmn`.
 
     The graph has to be the one of its document, which is checked by reading the document again.
@@ -437,7 +437,7 @@ def bpmn_document(graph: BpmnGraph) -> bpmn.Definitions:
         ValueError: If the graph was not read from BPMN, such as one built by hand
             or loaded from JSON, or changed after it was read.
     """
-    document: object = graph.value
+    document = graph.value
 
     if not isinstance(document, bpmn.Definitions) or from_bpmn(document) != graph:
         raise ValueError(

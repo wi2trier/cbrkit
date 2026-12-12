@@ -6,17 +6,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, Self, override
 
-from pydantic import model_validator
+from pydantic import JsonValue, model_validator
 
 from .._lazy import EXTRAS
 from .._shared.files import atomic_write, sync_directory
 from ..errors import Refused
 from ..limits import Limits
+from ..model import graph
 from ..model.graph import Graph, from_dict, from_json, to_dict
 from ..schema import Model
 from ..typing import Casebase, FilePath
 from ._formats import (
     FORMATS,
+    Document,
     FormatName,
     by_suffix,
     decoded_size,
@@ -35,6 +37,8 @@ __all__ = [
     "SUFFIXES",
     "CasebaseFormat",
     "Companion",
+    "FileGraph",
+    "FileKey",
     "Source",
     "companion",
     "detect",
@@ -44,11 +48,19 @@ __all__ = [
     "load",
     "load_detected",
     "load_files",
+    "load_graph",
     "members",
     "save",
     "subject",
 ]
 
+
+type _JsonGraph = Graph[str, JsonValue, JsonValue, JsonValue]
+type FileGraph = _JsonGraph | graph.BpmnGraph
+"""A graph read from JSON or a BPMN document."""
+
+type FileKey = int | str
+"""A case position, a record key, or a file name within a folder."""
 
 type CasebaseFormat = FormatName | Literal["bpmn"]
 """A file format of case bases or a folder of BPMN files."""
@@ -98,7 +110,7 @@ class Source(Model):
         return self
 
     @property
-    def keys(self) -> type[int | str]:
+    def keys(self) -> type[FileKey]:
         """The type of the keys of the cases.
 
         Folders, graphs, and text files are keyed by names, records without a key column by position,
@@ -203,7 +215,7 @@ def _member(path: Path) -> bool:
     )
 
 
-def _member_path(key: Any) -> Path | None:
+def _member_path(key: FileKey) -> Path | None:
     """Read a folder key in the same form as a member returned by `load`."""
     if isinstance(key, str):
         path = Path(key)
@@ -414,7 +426,7 @@ def detect_files(
 
 def _detect(
     files: Mapping[str, bytes], folder: bool, limits: Limits
-) -> tuple[Source, Any]:
+) -> tuple[Source, Document | None]:
     """The source descriptor of a case base held in memory and the parsed document of its file if the format holds mappings, None otherwise.
 
     The file that is parsed is checked against the byte limit first.
@@ -480,30 +492,44 @@ def _detect(
     return source, document
 
 
-def _decode(name: str, data: bytes, source: Source) -> Any:
+def load_graph(data: str | bytes, *, bpmn: bool = False) -> FileGraph:
+    """Parse one graph from a JSON or BPMN document.
+
+    Args:
+        data: Text or bytes of the document.
+        bpmn: Whether the document is BPMN XML. Otherwise it is CBRKit graph JSON.
+    """
+    if not bpmn:
+        return from_json(data)
+
+    with EXTRAS.hint("BPMN case bases"):
+        from ..model.graph import from_bpmn, parse_bpmn
+
+    return from_bpmn(parse_bpmn(data))
+
+
+def _decode(name: str, data: bytes, source: Source) -> JsonValue | FileGraph:
     """The case of the content of a file of a folder case base."""
-    if source.format == "bpmn":
-        with EXTRAS.hint("BPMN case bases"):
-            from ..model.graph import from_bpmn, parse_bpmn
-
-        with malformed(name):
-            return from_bpmn(parse_bpmn(data))
-
     with malformed(name):
         if source.format == "txt":
             return data.decode()
 
-        return from_json(data) if source.graphs else load_json(data)
+        if source.graphs or source.format == "bpmn":
+            return load_graph(data, bpmn=source.format == "bpmn")
+
+        return load_json(data)
 
 
-def _graphs(name: str, cases: Mapping[Any, Any]) -> dict[Any, Any]:
+def _graphs[K](
+    name: str, cases: Casebase[K, JsonValue]
+) -> dict[K, _JsonGraph]:
     with malformed(name):
         return {key: from_dict(value) for key, value in cases.items()}
 
 
 def load_files(
     files: Mapping[str, bytes], source: Source, limits: Limits = Limits()
-) -> Mapping[Any, Any]:
+) -> Casebase[FileKey, Any]:
     """Loads a case base held in memory as described by its source.
 
     Folders are keyed by the paths of their files relative to the folder, single graph and text files by
@@ -530,7 +556,7 @@ def load_files(
 
 def load_detected(
     files: Mapping[str, bytes], *, folder: bool = False, limits: Limits = Limits()
-) -> tuple[Source, Mapping[Any, Any]]:
+) -> tuple[Source, Casebase[FileKey, Any]]:
     """Detects and loads a case base held in memory, see `detect_files` and `load_files`, parsing the file of a mapping format once.
 
     Args:
@@ -550,13 +576,13 @@ def _load(
     files: Mapping[str, bytes],
     source: Source,
     limits: Limits,
-    document: Any = None,
-) -> Mapping[Any, Any]:
+    document: Document | None = None,
+) -> Casebase[Any, Any]:
     """Loads the case base, taking the parsed `document` of its single file if there is one."""
     if source.folder:
         names = _member_paths(files, source.format)
         limits.check_cases(len(names))
-        members: dict[str, Any] = {}
+        members: dict[FileKey, JsonValue | FileGraph] = {}
         size = 0
 
         for name in names:
@@ -576,15 +602,17 @@ def _load(
         limits.check_bytes(decoded_size(name, data))
         return {name: _decode(name, data, source)}
 
+    key_type = source.keys
+
     if document is None:
-        cases = parse_cases(name, data, source.key_column, limits, source.keys is str)
+        cases = parse_cases(name, data, source.key_column, limits, key_type is str)
     else:
         cases = document_cases(name, document, source.key_column, limits)
 
     for key in cases:
-        if type(key) is not source.keys:
+        if type(key) is not key_type:
             raise Refused(
-                f"{name} has the key {key!r}, which is no {source.keys.__name__}, set the key_type of its source"
+                f"{name} has the key {key!r}, which is no {key_type.__name__}, set the key_type of its source"
             )
 
     return _graphs(name, cases) if source.graphs else cases
@@ -592,7 +620,7 @@ def _load(
 
 def load(
     path: FilePath, source: Source | None = None, limits: Limits = Limits()
-) -> Mapping[Any, Any]:
+) -> Casebase[Any, Any]:
     """Loads a case base file or folder as described by its source, detected with `detect` if None, see `load_files`.
 
     Raises:
@@ -608,15 +636,15 @@ def load(
     return load_files(files, source, limits)
 
 
-def _plain(case: Any) -> Any:
+def _plain[V](case: V) -> V | dict[str, Any]:
     return to_dict(case, mode="json") if isinstance(case, Graph) else case
 
 
-def file_contents(
+def file_contents[K: FileKey, V](
     path: Path,
     source: Source,
-    casebase: Casebase[Any, Any],
-    delete: Collection[Any] = (),
+    casebase: Casebase[K, V],
+    delete: Collection[K] = (),
 ) -> dict[Path, bytes | None]:
     """The contents of the files that writing cases produces, None for a deleted file.
 
@@ -666,7 +694,9 @@ def file_contents(
     return files
 
 
-def save(path: FilePath, source: Source, casebase: Casebase[Any, Any]) -> None:
+def save[K: FileKey, V](
+    path: FilePath, source: Source, casebase: Casebase[K, V]
+) -> None:
     """Writes a case base as described by its source, the counterpart of `load`.
 
     A folder export publishes a complete case base into a new or empty destination, which it refuses otherwise.

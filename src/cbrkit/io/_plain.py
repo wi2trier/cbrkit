@@ -5,6 +5,7 @@ from math import isfinite
 from typing import Any
 
 import numpy as np
+from pydantic import JsonValue
 from pydantic_core import from_json, to_json, to_jsonable_python
 
 from ..errors import Refused
@@ -19,7 +20,7 @@ def _numpy(value: Any) -> Any:
     raise TypeError(f"Cannot write a {type(value).__name__}")
 
 
-def plain(value: Any) -> Any:
+def plain(value: Any) -> JsonValue:
     """A value as the plain data of JSON, which pydantic knows how to write and numpy values are converted to.
 
     Examples:
@@ -41,7 +42,7 @@ def dump_json(value: Any, *, indent: bool = False) -> bytes:
     )
 
 
-def load_json(data: str | bytes) -> Any:
+def load_json(data: str | bytes) -> JsonValue:
     """The value of a JSON text, refusing the non-standard `NaN` and `Infinity` and numbers that overflow to infinity.
 
     The parser rejects the former, so a walk over the result is needed for the latter.
@@ -53,7 +54,7 @@ def load_json(data: str | bytes) -> Any:
         Traceback (most recent call last):
         ValueError: A number overflows
     """
-    value = from_json(data, allow_inf_nan=False)
+    value: JsonValue = from_json(data, allow_inf_nan=False)
     pending = [value]
 
     while pending:

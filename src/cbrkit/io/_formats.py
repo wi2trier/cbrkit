@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 
 import polars as pl
 import yaml
+from pydantic import JsonValue
 
 from .._lazy import EXTRAS
 from .._shared.bounded import BoundedLoader, TreeDumper, zip_size
@@ -25,6 +26,7 @@ from ._tabular import Polars, dump_csv, parse_csv
 
 __all__ = [
     "FORMATS",
+    "Document",
     "FormatName",
     "by_suffix",
     "decoded_size",
@@ -36,14 +38,19 @@ __all__ = [
 ]
 
 
-def _jsonl(data: bytes, rows: int | None = None, as_text: str | None = None) -> list[Any]:
+type Document = JsonValue | Mapping[Any, Any] | list[Any] | pl.DataFrame
+
+
+def _jsonl(
+    data: bytes, rows: int | None = None, as_text: str | None = None
+) -> list[JsonValue]:
     """The records of a JSONL file, of which at most `rows` are read, whose values are typed already."""
     lines = (line for line in io.BytesIO(data) if line.strip())
 
     return [load_json(line) for line in islice(lines, rows)]
 
 
-def _yaml(data: bytes) -> Any:
+def _yaml(data: bytes) -> dict[Any, Any] | list[Any]:
     """The documents of a YAML file, merged into one mapping or list, whose aliases may not expand it far beyond its text."""
     documents = [
         doc for doc in yaml.load_all(data, Loader=BoundedLoader) if doc is not None
@@ -89,7 +96,7 @@ def _yaml_dump(document: Any) -> bytes:
     return stream.getvalue()
 
 
-def _toml(data: bytes) -> Any:
+def _toml(data: bytes) -> dict[str, Any] | list[Any]:
     r"""The tables of a TOML file as a mapping of cases, or the records of its only array.
 
     Examples:
@@ -107,7 +114,7 @@ def _toml(data: bytes) -> Any:
             return document
 
 
-def _scalar(text: str) -> Any:
+def _scalar(text: str) -> str | int | float | bool:
     """A JSON number or boolean as such, any other text as it is."""
     with contextlib.suppress(ValueError):
         if isinstance(value := load_json(text), bool | int | float):
@@ -116,17 +123,21 @@ def _scalar(text: str) -> Any:
     return text
 
 
-def _element(element: ElementTree.Element) -> Any:
+def _element(element: ElementTree.Element) -> JsonValue:
     """An element as its attributes and children by tag, repeated tags as lists, a leaf as its text."""
-    children: dict[str, list[Any]] = {}
+    children: dict[str, list[JsonValue]] = {}
 
     for child in element:
         children.setdefault(child.tag, []).append(_element(child))
 
-    if fields := {key: _scalar(value) for key, value in element.attrib.items()} | {
-        tag: values[0] if len(values) == 1 else values
-        for tag, values in children.items()
-    }:
+    fields: dict[str, JsonValue] = {
+        key: _scalar(value) for key, value in element.attrib.items()
+    }
+
+    for tag, values in children.items():
+        fields[tag] = values[0] if len(values) == 1 else values
+
+    if fields:
         return fields
 
     return _scalar(text) if (text := (element.text or "").strip()) else None
@@ -139,7 +150,7 @@ class _Builder(ElementTree.TreeBuilder):
         raise ValueError("A document type declaration is refused")
 
 
-def _xml(data: bytes) -> list[Any]:
+def _xml(data: bytes) -> list[JsonValue]:
     """The children of the root element of an XML file as records.
 
     Text in elements with attributes or children is left out, and a DTD is refused.
@@ -263,7 +274,7 @@ class Format:
     """
 
     suffixes: tuple[str, ...]
-    parse: Callable[[bytes, int | None, str | None], Any]
+    parse: Callable[[bytes, int | None, str | None], Document]
     serialize: Callable[[Any], bytes] | None = None
     mappings: bool = False
     decoded: Callable[[bytes], int] | None = None
@@ -329,7 +340,7 @@ def by_suffix(path: Path) -> FormatName | None:
     return next((name for name, f in FORMATS.items() if suffix in f.suffixes), None)
 
 
-def _cases(document: Any, key_column: str | None = None) -> Mapping[Any, Any]:
+def _cases(document: Document, key_column: str | None = None) -> Casebase[Any, Any]:
     """The cases of a document: a mapping as it is, and records keyed by `key_column` or by position.
 
     Raises:
@@ -457,7 +468,7 @@ def parse_cases(
 
 def document_cases(
     name: str,
-    document: Any,
+    document: Document,
     key_column: str | None = None,
     limits: Limits = Limits(),
 ) -> Mapping[Any, Any]:
@@ -489,9 +500,9 @@ def serialize_document(name: FormatName, document: Any) -> bytes:
     return func(document)
 
 
-def dump_cases(
+def dump_cases[K, V](
     name: FormatName,
-    casebase: Casebase[Any, Any],
+    casebase: Casebase[K, V],
     key_column: str | None = None,
     *,
     as_mapping: bool = False,

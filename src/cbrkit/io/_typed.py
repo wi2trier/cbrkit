@@ -4,7 +4,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, override
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from .._patch import check_expected
 from ..typing import Casebase, Patch, Storage
@@ -37,10 +37,10 @@ class TypedStorage[K, V](Storage[K, V]):
     def _load(self, cases: Casebase[K, Any]) -> dict[K, V]:
         return {key: self.adapter.validate_python(case) for key, case in cases.items()}
 
-    def _dump_case(self, case: V) -> Any:
+    def _dump_case(self, case: V) -> JsonValue:
         return self.adapter.dump_python(case, mode="json")
 
-    def _dump(self, cases: Casebase[K, V]) -> dict[K, Any]:
+    def _dump(self, cases: Casebase[K, V]) -> dict[K, JsonValue]:
         return {key: self._dump_case(case) for key, case in cases.items()}
 
     @override

@@ -135,6 +135,7 @@ def get_attribute(
         >>> db = sqlite3.connect(":memory:")
         >>> db.row_factory = sqlite3.Row
         >>> row = db.execute("SELECT 10 AS price").fetchone()
+        >>> db.close()
         >>> get_attribute(row, "price"), get_attribute(row, "year")
         (10, None)
         >>> from types import SimpleNamespace

@@ -192,12 +192,12 @@ def _csv_spans(lines: Sequence[str]) -> list[str]:
     return spans
 
 
-def patch_records(
+def patch_records[K, V](
     name: str,
     original: bytes,
-    stored: Sequence[Any],
-    cases: Mapping[Any, Any],
-    changed: Collection[Any],
+    stored: Sequence[K],
+    cases: Mapping[K, V],
+    changed: Collection[K],
     key_column: str | None = None,
 ) -> bytes | None:
     r"""The content of a CSV or JSON Lines file with only the changed records written anew, the others kept verbatim.
@@ -256,10 +256,10 @@ def patch_records(
     if key_column is None:
         check_positions(order)
 
-    def record(key: Any) -> Any:
+    def record(key: K) -> V | dict[str, Any]:
         return case_record(cases, key, key_column)
 
-    def fields(key: Any) -> Mapping[str, Any]:
+    def fields(key: K) -> Mapping[str, Any]:
         return mapping(record(key))
 
     def terminated(span: str) -> str:
