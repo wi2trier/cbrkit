@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, override
 
 from ..helpers import frozendict
-from ..io import Polars, load_detected
+from ..io import Polars, decoded_size, load_detected
 from ..limits import Limits
 from ..sim.embed.core import Keyed
 from ..spec import Config, case_model, infer
@@ -201,8 +201,8 @@ def load(
     data = files if isinstance(files, Mapping) else files()
     size = 0
 
-    for content in data.values():
-        size += len(content)
+    for name, content in data.items():
+        size += decoded_size(name, content)
         limits.check_bytes(size)
 
     source, decoded = load_detected(data, folder=folder, limits=limits)

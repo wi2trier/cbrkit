@@ -184,11 +184,14 @@ def app(
         max_concurrent: Most POST requests, which run the operations of REST and MCP, that run at once, the others wait.
 
     Raises:
-        ValueError: If the system has operations that write the case base, but there is neither a token nor `insecure`,
+        ValueError: If the token is empty, the system has operations that write the case base, but there is neither a token nor `insecure`,
             an allowed host holds a wildcard other than a leading `*.` or a lone `*`, or `max_concurrent` is below one.
     """
     if max_concurrent < 1:
         raise ValueError("At least one request must be allowed to run")
+
+    if token == "":
+        raise ValueError("The bearer token must not be empty")
 
     # the middleware checks its patterns only on the first request, as assertions
     if invalid := [

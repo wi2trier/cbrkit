@@ -41,6 +41,9 @@ def client(token: str | None = None, **sections) -> TestClient:
 
 def test_writes_need_a_token_and_a_json_body():
     with pytest.raises(ValueError, match="token"):
+        client(token="")
+
+    with pytest.raises(ValueError, match="token"):
         app(
             System.from_config(
                 spec.infer(CASES, cbrkit.io.Source(format="csv")),

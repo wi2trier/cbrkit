@@ -470,6 +470,24 @@ def test_a_cached_table_meets_the_limits_of_its_files():
         cbrkit.system.load(files, cache=cache, key="cars", limits=limits)
 
 
+def test_cached_packed_table_meets_decoded_size_limit():
+    buffer = io.BytesIO()
+    pl.DataFrame({"price": list(range(100))}).write_parquet(buffer)
+    files = {"cars.parquet": buffer.getvalue()}
+    cache = cbrkit.system.CaseBaseCache()
+    loaded = cbrkit.system.load(files, cache=cache, key="cars")
+    limits = spec.Limits(max_bytes=loaded.size - 1)
+
+    assert loaded.size == cbrkit.io.decoded_size("cars.parquet", files["cars.parquet"])
+    assert loaded.size > len(files["cars.parquet"])
+
+    with pytest.raises(cbrkit.errors.Refused, match="larger"):
+        cbrkit.system.load(files, limits=limits)
+
+    with pytest.raises(cbrkit.errors.Refused, match="larger"):
+        cbrkit.system.load(files, cache=cache, key="cars", limits=limits)
+
+
 def test_loaded_keeps_cases_for_the_cache():
     files = {
         "cars.json": b'[{"fuel": "petrol"}, {"fuel": "diesel"}, {"fuel": "petrol"}]'
