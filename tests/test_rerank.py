@@ -166,19 +166,21 @@ def test_http_reranker_parses_results() -> None:
 
 
 def test_http_reranker_sends_its_instruction_and_extra_body() -> None:
-    """The instruction of an instruction-aware model and the extra body are sent with the request."""
+    """The instruction of an instruction-aware model and the extra body are sent with the request, the body fields beating the extra body."""
     _, requests = _run_http_reranker(
         {"results": [{"index": 0, "relevance_score": 0.5}]},
         [Batch({"a": "doc a"}, "query")],
         model="rerank-x",
         url="https://reranker.test/rerank",
         instruction="Find answers",
-        extra_body={"truncate_prompt_tokens": -1},
+        extra_body={"truncate_prompt_tokens": -1, "model": "forged", "documents": []},
     )
 
     body = from_json(requests[0].content)
     assert body["instruction"] == "Find answers"
     assert body["truncate_prompt_tokens"] == -1
+    assert body["model"] == "rerank-x"
+    assert body["documents"] == ["doc a"]
 
 
 def test_http_reranker_sends_api_key_and_headers() -> None:

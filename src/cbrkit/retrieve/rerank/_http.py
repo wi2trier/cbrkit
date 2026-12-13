@@ -54,7 +54,7 @@ class HTTP(RerankFunc):
             `api_key` takes precedence over an `Authorization` entry here.
         instruction: Task instruction of an instruction-aware model, such as Qwen3-Reranker,
             its own if None, as `CrossEncoder` applies it.
-        extra_body: Merged into the JSON body of every request, which it may override,
+        extra_body: Merged under the JSON body of every request, whose fields it cannot override,
             such as `{"truncate_prompt_tokens": -1}` for vLLM to truncate documents over the length of the model.
     """
 
@@ -85,7 +85,7 @@ class HTTP(RerankFunc):
         )
         response = await self.client.post(
             self.url,
-            json=body.model_dump(exclude_none=True) | dict(self.extra_body or {}),
+            json=dict(self.extra_body or {}) | body.model_dump(exclude_none=True),
             headers=self._request_headers,
         )
         response.raise_for_status()
