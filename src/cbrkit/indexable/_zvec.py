@@ -378,12 +378,12 @@ class Zvec[K: str | UUID, V = str]:
         and checks the cases that it needs before it creates the collection or changes a document.
         Since zvec has no transactions, a failure while it writes can leave the changes of earlier batches in place.
         """
+        if patch.empty and patch.expected is None:
+            return []
+
         written, _ = merge_patch(patch)
         keys = new_keys(self.key_type, (), len(patch.add))
         written |= dict(zip(keys, patch.add, strict=True))
-
-        if patch.empty:
-            return keys
 
         docs, schema = await self._build_docs(written) if written else ([], None)
         needed = footprint(patch)
@@ -404,7 +404,10 @@ class Zvec[K: str | UUID, V = str]:
                 if needed is None
                 else self._fetch(collection, needed)
             )
-            apply(collection, plan_patch(stored, patch, lambda *_: keys).deleted)
+            writes = plan_patch(stored, patch, lambda *_: keys)
+
+            if not patch.empty:
+                apply(collection, writes.deleted)
 
         def create() -> None:
             _ = plan_patch({}, patch, lambda *_: keys)

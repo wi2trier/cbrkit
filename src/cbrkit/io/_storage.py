@@ -253,7 +253,15 @@ class FileStorage[K: FileKey = Any, V = Any](SnapshotIndex[K, V], Storage[K, V])
         with self._lock:
             stamp, stored = self._current()
             writes = _plan(self.source, stored, patch)
-            original = None if stamp is None else self.path.read_bytes()
+
+            if patch.empty:
+                return []
+
+            original = (
+                self.path.read_bytes()
+                if stamp is not None and self.source.patchable
+                else None
+            )
             files = _contents(
                 self.path, self.source, stored, writes, original, self.limits
             )
@@ -279,7 +287,7 @@ class FileStorage[K: FileKey = Any, V = Any](SnapshotIndex[K, V], Storage[K, V])
     @override
     async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
         """Insert, replace, delete, and add cases as one mutation, the keys of the added cases as the next positions or integers, or new UUIDv7 strings."""
-        if patch.empty:
+        if patch.empty and patch.expected is None:
             return []
 
         return await anyio.to_thread.run_sync(self._patch, patch)

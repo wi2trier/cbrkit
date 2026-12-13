@@ -61,12 +61,14 @@ class InMemory[K, V](SnapshotIndex[K, V]):
 
     async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
         """Insert, replace, delete, and add cases as one mutation."""
-        if patch.empty:
+        if patch.empty and patch.expected is None:
             return []
 
         with self._lock:
             current = self._cases
             writes = plan_patch(current, patch, partial(new_keys, self.key_type))
-            self._cases = writes.apply(current)
+
+            if not patch.empty:
+                self._cases = writes.apply(current)
 
         return writes.keys

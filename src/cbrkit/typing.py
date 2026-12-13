@@ -660,7 +660,7 @@ class Patch[K, V]:
 
     @property
     def empty(self) -> bool:
-        """Whether the patch changes nothing."""
+        """Whether the patch changes nothing. The storage must still check any expected cases."""
         return not (self.upsert or self.delete or self.add or self.insert)
 
 

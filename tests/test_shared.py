@@ -3,7 +3,8 @@ import io
 import stat
 import threading
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,21 +23,37 @@ async def _thread() -> threading.Thread:
     return threading.current_thread()
 
 
+async def test_bounded_gather_isolates_each_call_from_the_iterator() -> None:
+    marker = ContextVar("marker", default="caller")
+
+    def items() -> Iterator[int]:
+        with marker.set("iterator"):
+            yield from range(2)
+
+    async def read_then_set(item: int) -> str:
+        previous = marker.get()
+        marker.set(str(item))
+
+        return previous
+
+    assert await gather(read_then_set, items(), limit=1) == ["iterator", "iterator"]
+    assert marker.get() == "caller"
+
+
 async def test_gather_keeps_the_order_within_the_limit() -> None:
     in_flight: list[int] = []
-    peak = 0
+    counts: list[int] = []
 
     async def double(item: int) -> int:
-        nonlocal peak
         in_flight.append(item)
-        peak = max(peak, len(in_flight))
+        counts.append(len(in_flight))
         await anyio.sleep(0.01 * (5 - item))
         in_flight.remove(item)
 
         return 2 * item
 
     assert await gather(double, range(5), limit=2) == [0, 2, 4, 6, 8]
-    assert peak == 2
+    assert max(counts) == 2
 
     with pytest.raises(ValueError):
         _ = await gather(double, [1], limit=0)

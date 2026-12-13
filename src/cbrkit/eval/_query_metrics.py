@@ -34,6 +34,9 @@ def concordances(
 ) -> tuple[int, int, int]:
     """Compute the number of concordant and discordant pairs in a ranking.
 
+    A pair of distinct relevance counts toward the total even when the scores tie.
+    Tied scores leave the pair unordered.
+
     Args:
         qrel: The query relevance judgments.
         run: The ranking produced by the system.
@@ -80,17 +83,24 @@ def concordances(
     rels = np.array([relevant[doc] for doc in retrieved], dtype=np.float64)
     scores = np.array([run[doc] for doc in retrieved], dtype=np.float64)
 
-    rel_order = np.sign(rels[:, None] - rels[None, :])
-    covered = np.triu(rel_order != 0, k=1)
-    concordant = int(
-        np.sum(covered & (rel_order == np.sign(scores[:, None] - scores[None, :])))
-    )
+    higher_relevance = rels[:, None] > rels[None, :]
+    higher_score = scores[:, None] > scores[None, :]
 
-    return concordant, int(np.sum(covered)) - concordant, pairs
+    return (
+        int(np.count_nonzero(higher_relevance & higher_score)),
+        int(np.count_nonzero(higher_relevance & higher_score.T)),
+        pairs,
+    )
 
 
 def _relevant(qrel: Mapping[str, int], relevance_level: int) -> dict[str, int]:
     return {doc: rel for doc, rel in qrel.items() if rel >= relevance_level}
+
+
+def _count_hits(
+    relevant: Mapping[str, int], run: Mapping[str, float], k: int | None
+) -> float:
+    return float(sum(doc in relevant for doc in sim_map2ranking(run, k)))
 
 
 def _dcg(gains: Sequence[float], burges: bool) -> float:
@@ -116,9 +126,7 @@ def hits(
         k: Number of top-ranked cases that count, all if None.
         relevance_level: Minimal relevance of a relevant case.
     """
-    relevant = _relevant(qrel, relevance_level)
-
-    return float(sum(doc in relevant for doc in sim_map2ranking(run, k)))
+    return _count_hits(_relevant(qrel, relevance_level), run, k)
 
 
 def hit_rate(
@@ -181,7 +189,7 @@ def recall(
     """
     relevant = _relevant(qrel, relevance_level)
 
-    return hits(qrel, run, k, relevance_level) / len(relevant) if relevant else 0.0
+    return _count_hits(relevant, run, k) / len(relevant) if relevant else 0.0
 
 
 def f1(
@@ -198,10 +206,16 @@ def f1(
         k: Number of top-ranked cases that count, all if None.
         relevance_level: Minimal relevance of a relevant case.
     """
-    p = precision(qrel, run, k, relevance_level)
-    r = recall(qrel, run, k, relevance_level)
+    relevant = _relevant(qrel, relevance_level)
+    count = _count_hits(relevant, run, k)
 
-    return 2 * p * r / (p + r) if p + r else 0.0
+    if not count:
+        return 0.0
+
+    p = count / (len(run) if k is None else k)
+    r = count / len(relevant)
+
+    return 2 * p * r / (p + r)
 
 
 def r_precision(
@@ -220,7 +234,9 @@ def r_precision(
     """
     relevant = _relevant(qrel, relevance_level)
 
-    return precision(qrel, run, len(relevant), relevance_level) if relevant else 0.0
+    return (
+        _count_hits(relevant, run, len(relevant)) / len(relevant) if relevant else 0.0
+    )
 
 
 def reciprocal_rank(

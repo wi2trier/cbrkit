@@ -17,7 +17,7 @@ def node_mapping_feasible[K: Hashable, N](
     A mapping is feasible if it is already fixed in `s.node_mapping` or if both
     nodes are still open candidates (i.e., present in `s.open_x_nodes`/`s.open_y_nodes`).
     """
-    return x_node.key == s.node_mapping.get(y_node.key) or (
+    return (y_node.key, x_node.key) in s.node_mapping.items() or (
         y_node.key in s.open_y_nodes and x_node.key in s.open_x_nodes
     )
 

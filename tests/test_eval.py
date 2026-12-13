@@ -1,3 +1,6 @@
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import get_args
 
 import pytest
@@ -56,6 +59,52 @@ def test_metric(metric: cbrkit.eval.Metric) -> None:
     result = cbrkit.eval.compute(QRELS, RUN, [metric])
 
     assert result[metric] == pytest.approx(EXPECTED[str(metric)])
+
+
+def test_tied_scores_leave_relevance_pairs_unordered() -> None:
+    """A tie contributes neither a concordance nor a discordance."""
+    qrel = {"a": 2, "b": 1}
+    run = {"a": 0.5, "b": 0.5}
+
+    assert cbrkit.eval.concordances(qrel, run, None, 1) == (0, 0, 1)
+    assert cbrkit.eval.Metric(name="correctness")(qrel, run) == 0.0
+    assert cbrkit.eval.Metric(name="completeness")(qrel, run) == 0.0
+
+
+def test_score_metrics_align_shared_cases_once() -> None:
+    """Multiple metrics share the conversions of the same cases."""
+    converted: list[float] = []
+
+    class Score(float):
+        def __float__(self) -> float:
+            converted.append(self)
+
+            return super().__float__()
+
+    result = cbrkit.eval.compute_score_metrics(
+        {"q": {"b": Score(2), "a": Score(1), "c": Score(3)}},
+        {"q": {"a": Score(4), "b": Score(6)}},
+        [math.dist, math.sumprod],
+    )
+
+    assert result == {math.dist: 5.0, math.sumprod: 16.0}
+    assert converted == [1, 2, 4, 6]
+
+
+def test_equal_metric_keys_keep_the_last_result() -> None:
+    @dataclass(frozen=True, slots=True)
+    class Metric:
+        value: float = field(compare=False)
+
+        def __call__(self, expected: Sequence[float], actual: Sequence[float]) -> float:
+            return self.value
+
+    scores = {"q": {"case": 1.0}}
+    first, last = Metric(1.0), Metric(2.0)
+
+    assert cbrkit.eval.compute_score_metrics(scores, scores, [first, last]) == {
+        first: 2.0
+    }
 
 
 def test_custom_metric_and_aggregation() -> None:

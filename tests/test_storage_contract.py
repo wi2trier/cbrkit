@@ -24,7 +24,7 @@ from cbrkit.indexable import (
     ZvecRetriever,
     put_index,
 )
-from cbrkit.io import TypedStorage
+from cbrkit.io import FileStorage, Source, TypedStorage
 from cbrkit.typing import Batch, Patch, Storage, Unbounded
 
 
@@ -218,6 +218,40 @@ async def test_expected_cases_must_be_all_of_them(stored: Stored) -> None:
             await storage.patch_index(Patch(upsert={k.a: "x"}, expected=stale))
 
     assert await _cases(storage) == {k.a: "ALPHA", k.b: "beta"}
+
+
+async def test_empty_patch_checks_expected_cases(stored: Stored) -> None:
+    """A plan that keeps all cases still depends on the cases it read."""
+    storage, k = stored.storage, stored.keys
+    snapshot = Patch(expected=await storage.get_index())
+    partial = Patch(expected={k.a: "alpha"}, partial=True)
+
+    assert await storage.patch_index(snapshot) == []
+    assert await storage.patch_index(partial) == []
+
+    await storage.patch_index(Patch(delete=[k.a], expected=None))
+
+    for stale in (snapshot, partial):
+        with pytest.raises(Conflict):
+            await storage.patch_index(stale)
+
+    with pytest.raises(Conflict):
+        await storage.patch_index(Patch(expected={}))
+
+    assert await _cases(storage) == {k.b: "beta"}
+
+
+async def test_empty_patch_preserves_missing_file(tmp_path: Path) -> None:
+    """Checking a missing file leaves it absent."""
+    path = tmp_path / "cases.jsonl"
+    storage = FileStorage(path=path, source=Source(format="jsonl"))
+
+    assert await storage.patch_index(Patch(expected={})) == []
+
+    with pytest.raises(Conflict):
+        await storage.patch_index(Patch(expected={0: {"a": 1}}))
+
+    assert not path.exists()
 
 
 async def test_partial_expected_cases_check_only_what_was_read(stored: Stored) -> None:

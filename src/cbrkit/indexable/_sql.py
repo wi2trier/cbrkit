@@ -681,9 +681,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
 
         return cases
 
-    async def get_index(
-        self, *, conn: AsyncConnection | None = None
-    ) -> Casebase[K, V]:
+    async def get_index(self, *, conn: AsyncConnection | None = None) -> Casebase[K, V]:
         """Read all cases, including uncommitted changes on a supplied connection."""
         if conn is not None:
             return await self._read_all(conn)
@@ -732,7 +730,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
         Integer keys continue after the largest key of the table.
         Other keys are new UUIDv7 values, as `uuid.UUID` for UUID columns and as strings otherwise.
         """
-        if patch.empty:
+        if patch.empty and patch.expected is None:
             return []
 
         # The order of `Writes.written`, which the keys are zipped with after the plan.

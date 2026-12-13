@@ -11,7 +11,7 @@ import numpy as np
 import scipy
 
 from ...helpers import BatchFunc, batchify, frozendict
-from ...model.graph import Graph
+from ...model.graph import Edge, Graph
 from ...model.similarity import GraphSim
 from ...typing import Explainable, Explanation, Float, GraphExplanation
 from .._explain import explain
@@ -70,6 +70,18 @@ class PairSimilarities[K: Hashable]:
     node_values: Mapping[tuple[K, K], Float]
 
 
+def _endpoints_mapped[K: Hashable, N, E](
+    case: Edge[K, N, E], query: Edge[K, N, E], node_mapping: Mapping[K, K]
+) -> bool:
+    """Whether both query endpoints map to the corresponding case endpoints."""
+    pairs = node_mapping.items()
+
+    return (query.source.key, case.source.key) in pairs and (
+        query.target.key,
+        case.target.key,
+    ) in pairs
+
+
 def _induced_edge_candidates[K: Hashable, N, E, G](
     case: Graph[K, N, E, G],
     query: Graph[K, N, E, G],
@@ -80,10 +92,7 @@ def _induced_edge_candidates[K: Hashable, N, E, G](
     return [
         (y_key, x_key)
         for y_key, x_key in edge_pair_sims
-        if case.edges[x_key].source.key
-        == node_mapping.get(query.edges[y_key].source.key)
-        and case.edges[x_key].target.key
-        == node_mapping.get(query.edges[y_key].target.key)
+        if _endpoints_mapped(case.edges[x_key], query.edges[y_key], node_mapping)
     ]
 
 

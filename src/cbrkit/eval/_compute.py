@@ -41,24 +41,23 @@ def compute_score_metrics[Q, C](
         >>> compute_score_metrics({"q": {"a": 1.0, "b": 0.5}}, {"q": {"a": 0.75, "c": 0.0}}, [error])[error]
         0.25
     """
-    queries = expected.keys() & actual.keys()
-    values: dict[ScoreMetricFunc, float] = {}
+    if not metrics:
+        return {}
 
-    for metric in metrics:
-        scores = []
+    scores: list[tuple[ScoreMetricFunc, list[float]]] = [
+        (metric, []) for metric in metrics
+    ]
 
-        for query in queries:
-            cases = sorted(expected[query].keys() & actual[query].keys(), key=str)
-            scores.append(
-                metric(
-                    [float(expected[query][case]) for case in cases],
-                    [float(actual[query][case]) for case in cases],
-                )
-            )
+    for query in expected.keys() & actual.keys():
+        expected_cases, actual_cases = expected[query], actual[query]
+        cases = sorted(expected_cases.keys() & actual_cases.keys(), key=str)
+        targets = tuple(float(expected_cases[case]) for case in cases)
+        predictions = tuple(float(actual_cases[case]) for case in cases)
 
-        values[metric] = _aggregate(scores, aggregation)
+        for metric, values in scores:
+            values.append(metric(targets, predictions))
 
-    return values
+    return {metric: _aggregate(values, aggregation) for metric, values in scores}
 
 
 def _texts[C, T](cases: Mapping[C, T]) -> dict[str, T]:

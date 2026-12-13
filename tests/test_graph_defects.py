@@ -335,7 +335,8 @@ def test_astar_keeps_partial_matches_without_certifying_them(partial: bool) -> N
         init=EmptyMapping(),
         selection=lambda x, y, state, sims, costs: (
             None
-            if state.node_mapping and (not partial or state.node_mapping.get("a") == "a")
+            if state.node_mapping
+            and (not partial or state.node_mapping.get("a") == "a")
             else astar.InOrder()(x, y, state, sims, costs)
         ),
     )
@@ -344,6 +345,20 @@ def test_astar_keeps_partial_matches_without_certifying_them(partial: bool) -> N
     assert sim.mapping == ({"b": "b"} if partial else {"a": "a"})
     assert sim.value == 0.5
     assert not sim.exact
+
+
+def test_astar_distinguishes_none_key_from_unmapped_node() -> None:
+    """A self-loop at None requires an actual match of its node."""
+    case = from_dict(
+        {"nodes": {None: "A"}, "edges": {"e": {"source": None, "target": None}}}
+    )
+    query = graph({"a": "B"}, {"f": ("a", "a", None)})
+    search = astar.Astar(
+        node_measure=equality, node_matcher=lambda x, y: x == y, partial_mapping=True
+    )
+
+    assert search(case, query).edge_mapping == {}
+    assert search(case, case).edge_mapping == {"e": "e"}
 
 
 def test_graph_keys_round_trip_in_python_and_json() -> None:

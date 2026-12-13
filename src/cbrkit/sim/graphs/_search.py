@@ -12,6 +12,7 @@ from .._nested import NestedMeasure
 from ._base import (
     BaseGraphSimFunc,
     PairSimilarities,
+    _endpoints_mapped,
     _induced_edge_candidates,
     _mutually_unique_mapping,
 )
@@ -256,9 +257,7 @@ class SearchGraphSimFunc[K: Hashable, N, E, G](BaseGraphSimFunc[K, N, E, G], ABC
             self.edge_matcher(x_value.value, y_value.value)
             and y_key in state.open_y_edges
             and x_key in state.open_x_edges
-            # source and target of the edge must be mapped to the same nodes
-            and x_value.source.key == state.node_mapping.get(y_value.source.key)
-            and x_value.target.key == state.node_mapping.get(y_value.target.key)
+            and _endpoints_mapped(x_value, y_value, state.node_mapping)
         )
 
     def append_skipped(
