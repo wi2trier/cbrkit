@@ -1,16 +1,8 @@
 """SQLite storage backend with the sqlite-vec extension."""
 
-from collections.abc import (
-    AsyncGenerator,
-    Callable,
-    Hashable,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import AsyncGenerator, Callable, Collection, Hashable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from itertools import batched
 from operator import neg
 from typing import Any, ClassVar, Literal, Self, override
 
@@ -19,6 +11,7 @@ import sqlalchemy as sa
 import sqlite_vec as sqlite_vec_ext
 from aiosqlite import Connection as AiosqliteConnection
 from pydantic import JsonValue
+from pydantic_core import to_json
 from sqlalchemy import event
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import AdaptedConnection
@@ -103,9 +96,6 @@ def _fts_match(query: str) -> str:
 _VEC_KEY = "cbrkit_key"
 _VEC_VALUE = "cbrkit_vec"
 """The parameters of the `vec0` statements, which no column of the table may be named like."""
-
-_IN_LIMIT = 32_766
-"""Most bind parameters of a statement that SQLite accepts."""
 
 
 def serialize_vector(vec: NumpyArray) -> bytes:
@@ -451,11 +441,18 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         await conn.execute(sa.delete(self.fingerprint_table).where(sa.false()))
 
     @override
-    def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
-        kc = self.sa_table.c[self.key]
+    def in_keys(self, keys: Collection[K]) -> sa.ColumnElement[bool]:
+        """Bind one JSON array so even large filters leave room for other parameters."""
+        if not keys:
+            return sa.false()
 
-        for chunk in batched(keys, _IN_LIMIT):
-            yield kc.in_(chunk)
+        kc = self.sa_table.c[self.key]
+        dialect = self.engine.dialect
+        bind = kc.type.dialect_impl(dialect).bind_processor(dialect)
+        values = list(keys) if bind is None else [bind(key) for key in keys]
+        items = sa.func.json_each(to_json(values).decode()).table_valued("value")
+
+        return kc.in_(sa.select(items.c.value))
 
     @override
     async def _do_upsert(self, conn: AsyncConnection, prepared: Prepared) -> None:

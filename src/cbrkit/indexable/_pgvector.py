@@ -1,6 +1,6 @@
 """PostgreSQL/pgvector storage backend."""
 
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
 from operator import neg
@@ -361,13 +361,13 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
         await conn.execute(sa.DDL(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
 
     @override
-    def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
+    def in_keys(self, keys: Collection[K]) -> sa.ColumnElement[bool]:
         """Match `keys` through `= ANY(:keys)`, one array parameter for any count."""
         if not keys:
-            return
+            return sa.false()
 
         kc = self.sa_table.c[self.key]
-        yield kc == sa.any_(sa.bindparam("keys", list(keys), type_=ARRAY(kc.type)))
+        return kc == sa.any_(sa.bindparam("keys", list(keys), type_=ARRAY(kc.type)))
 
     @override
     async def _write_index(self, conn: AsyncConnection, prepared: Prepared) -> None:

@@ -8,7 +8,6 @@ from collections.abc import (
     Collection,
     Coroutine,
     Hashable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -481,10 +480,6 @@ class SQLStorage[K: Hashable, V = str](ABC):
         """Locks the table against other writers until the transaction ends."""
 
     @abstractmethod
-    def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
-        """Predicates matching `keys`, split where the dialect caps the bind parameters of a statement."""
-
-    @abstractmethod
     async def _fit_index(self, conn: AsyncConnection, fingerprint: JsonValue) -> bool:
         """Fit the index to its declaration and return whether it is complete for `fingerprint`.
 
@@ -636,34 +631,34 @@ class SQLStorage[K: Hashable, V = str](ABC):
         """`where` restricted to the `scope`, each optional."""
         return sa.and_(sa.true(), *(c for c in (where, self._scope) if c is not None))
 
+    @abstractmethod
     def in_keys(self, keys: Collection[K]) -> sa.ColumnElement[bool]:
-        """A predicate matching the rows of `keys`, none if empty."""
-        return sa.or_(sa.false(), *self._keys_in(list(keys)))
+        """Match the rows of `keys` with one bind parameter, none if empty."""
 
     async def _check_scope(self, conn: AsyncConnection, keys: Sequence[K]) -> None:
         """Raise `Refused` if a row of `keys` exists outside the `scope`."""
-        if (scope := self._scope) is None:
+        if not keys or (scope := self._scope) is None:
             return
 
         outside = sa.func.sum(sa.case((scope, 0), else_=1))
+        stmt = sa.select(outside).select_from(self.sa_table).where(self.in_keys(keys))
 
-        for where in self._keys_in(keys):
-            stmt = sa.select(outside).select_from(self.sa_table).where(where)
-
-            if (await conn.execute(stmt)).scalar():
-                raise Refused(
-                    "A write must not touch rows outside the scope of the storage"
-                )
+        if (await conn.execute(stmt)).scalar():
+            raise Refused("A write must not touch rows outside the scope of the storage")
 
     # -- reading --------------------------------------------------------------
 
-    async def _read_all(
-        self, conn: AsyncConnection, where: sa.ColumnElement[bool] | None = None
+    async def _read(
+        self, conn: AsyncConnection, keys: Collection[K] | None = None
     ) -> dict[K, V]:
+        if keys is not None and not keys:
+            return {}
+
         codec = self._codec
         payload_names = codec.columns
         kc = self.sa_table.c[self.key]
         payload_cols = [self.sa_table.c[n] for n in payload_names]
+        where = self.in_keys(keys) if keys is not None else None
         stmt = sa.select(kc, *payload_cols).where(self.scoped(where))
         rows = (await conn.execute(stmt)).all()
 
@@ -672,22 +667,13 @@ class SQLStorage[K: Hashable, V = str](ABC):
             for row in rows
         }
 
-    async def _read_in(self, conn: AsyncConnection, keys: Collection[K]) -> dict[K, V]:
-        """The cases of `keys`, read with one statement per batch to stay under the parameter cap."""
-        cases: dict[K, V] = {}
-
-        for where in self._keys_in(list(keys)):
-            cases |= await self._read_all(conn, where)
-
-        return cases
-
     async def get_index(self, *, conn: AsyncConnection | None = None) -> Casebase[K, V]:
         """Read all cases, including uncommitted changes on a supplied connection."""
         if conn is not None:
-            return await self._read_all(conn)
+            return await self._read(conn)
 
         async with self.engine.connect() as tx:
-            return await self._read_all(tx)
+            return await self._read(tx)
 
     async def get_keys(self) -> Collection[K]:
         async with self.engine.connect() as conn:
@@ -697,7 +683,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
 
     async def get_cases(self, keys: Collection[K], /) -> Casebase[K, V]:
         async with self.engine.connect() as conn:
-            return await self._read_in(conn, keys)
+            return await self._read(conn, keys)
 
     # -- mutations ------------------------------------------------------------
 
@@ -716,7 +702,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
             return
 
         async with self._write_transaction(conn, lock=True) as tx:
-            patch = compute_index_diff(await self._read_all(tx), data)
+            patch = compute_index_diff(await self._read(tx), data)
             await self._write(tx, await self.prepare(patch.upsert), patch.delete)
 
     async def patch_index(
@@ -743,12 +729,7 @@ class SQLStorage[K: Hashable, V = str](ABC):
         lock = patch.expected is not None or bool(patch.insert) or sequential
 
         async with self._write_transaction(conn, lock=lock) as tx:
-            keys = footprint(patch)
-            stored = (
-                await self._read_all(tx)
-                if keys is None
-                else await self._read_in(tx, keys)
-            )
+            stored = await self._read(tx, footprint(patch))
             writes = plan_patch(
                 stored,
                 patch,

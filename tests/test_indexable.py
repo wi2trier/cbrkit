@@ -555,7 +555,7 @@ async def test_pgvector_deletes_keys_through_one_array_parameter(
         scope=Unscoped.TABLE,
     )
     keys = [uuid4() for _ in range(70_000)]
-    stmt = sa.delete(storage.sa_table).where(*storage._keys_in(keys))
+    stmt = sa.delete(storage.sa_table).where(storage.in_keys(keys))
     compiled = stmt.compile(dialect=postgresql.dialect())
 
     assert "= ANY" in str(compiled)
@@ -1064,15 +1064,25 @@ async def test_put_index_twice_with_a_mapped_class_without_equality(
     await put_index(storage, data)
 
 
-async def test_sql_reads_uuid_keys_in_batches(make_storage: MakeStorage) -> None:
+async def test_sqlite_binds_large_key_sets_once(make_storage: MakeStorage) -> None:
     storage = make_storage(key_type=UUID, value_column="value")
-    a = uuid4()
+    a, b = uuid4(), uuid4()
     await storage.create()
-    await put_index(storage, {a: "alpha"})
+    await put_index(storage, {a: "alpha", b: "alpha beta"})
 
-    # more keys than SQLite binds in one statement
-    keys = [a, *(uuid4() for _ in range(40_000))]
+    keys = [*(uuid4() for _ in range(40_000)), a]
+    where = storage.in_keys(keys)
+    stmt = sa.delete(storage.sa_table).where(where)
+    compiled = stmt.compile(
+        dialect=storage.engine.dialect, compile_kwargs={"render_postcompile": True}
+    )
+    assert len(compiled.params) == 1
     assert await storage.get_cases(keys) == {a: "alpha"}
+    sparse = SQLiteVecRetriever(storage=storage, search=Sparse())
+    result = await sparse([Batch(dict.fromkeys(keys, ""), "alpha")])
+    assert set(result[0].casebase) == {a}
+    assert await storage.delete_where(where) == [a]
+    assert await storage.get_index() == {b: "alpha beta"}
 
 
 async def test_narrow_shares_the_table_of_a_host_and_refuses_a_built_one(
