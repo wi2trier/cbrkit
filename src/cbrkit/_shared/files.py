@@ -15,6 +15,7 @@ __all__ = [
     "atomic_write",
     "durable_rename",
     "is_partial",
+    "partial_name",
     "stage_write",
     "sync_directory",
 ]
@@ -47,6 +48,11 @@ def durable_rename(source: Path, target: Path, /) -> None:
 
     if source.parent != target.parent:
         sync_directory(source.parent)
+
+
+def partial_name() -> str:
+    """A fresh unique name of a partial file, of constant length and unrelated to the file it is written for, which `is_partial` recognizes."""
+    return f"{_PARTIAL_PREFIX}{secrets.token_hex(_PARTIAL_BYTES)}{_PARTIAL_SUFFIX}"
 
 
 def is_partial(name: str, /) -> bool:
@@ -87,9 +93,7 @@ def stage_write(path: Path, data: bytes | str | Iterable[bytes]) -> Path:
         # a symlink is replaced rather than written through, so the file it points to lends no permissions
         mode = status.st_mode & 0o777 if stat.S_ISREG(status.st_mode) else None
 
-    partial = path.with_name(
-        f"{_PARTIAL_PREFIX}{secrets.token_hex(_PARTIAL_BYTES)}{_PARTIAL_SUFFIX}"
-    )
+    partial = path.with_name(partial_name())
     chunks = (
         [data.encode() if isinstance(data, str) else data]
         if isinstance(data, bytes | str)
