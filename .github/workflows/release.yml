@@ -50,7 +50,7 @@ jobs:
         with:
           name: uv-build
           path: ./dist
-      - uses: astral-sh/attest-action@v0.0.7
+      - uses: astral-sh/attest-action@v0.0.8
       - run: uv publish
   build-docs:
     runs-on: ubuntu-latest

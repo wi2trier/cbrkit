@@ -19,7 +19,7 @@ workflows:
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
         - 'actions/upload-pages-artifact@v5'
-        - 'astral-sh/attest-action@v0.0.7'
+        - 'astral-sh/attest-action@v0.0.8'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'cachix/cachix-action@v18'
         - 'cihelper/action-semanticrelease-uv@v1'
@@ -67,16 +67,16 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f'
-    'astral-sh/attest-action@v0.0.7':
-        ref: 'v0.0.7'
-        commit: 'sha1-39b6ce43875c196a579e31635b11aa2a2036384a'
+    'astral-sh/attest-action@v0.0.8':
+        ref: 'v0.0.8'
+        commit: 'sha1-feb3cb0c981e24ce823147a4d0027be06c8276d5'
         owner_id: 115962839
         repo_id: 1101470881
         uses:
-            - 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7'
-    'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7':
-        ref: 'v10.2.0'
-        commit: 'sha1-c18668ad3cf93ea998bef934396af7bb5c839dc7'
+            - 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
+    'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951':
+        ref: 'v10.4.2'
+        commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
     'astral-sh/setup-uv@v10.4.2':
