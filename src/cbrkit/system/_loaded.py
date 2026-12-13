@@ -10,17 +10,19 @@ from collections.abc import (
     Mapping,
     MutableMapping,
 )
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
+from pathlib import PurePath
 from typing import Any, override
 
 from pydantic import JsonValue
 
 from ..helpers import frozendict
-from ..io import FileKey, Polars, decoded_size, load_detected
+from ..io import FileKey, Polars, Source, decoded_size, load_detected
 from ..limits import Limits
 from ..sim.embed.core import Keyed
 from ..spec import Config, case_model, infer
-from ..typing import EmbeddingFunc, NumpyArray
+from ..typing import Casebase, EmbeddingFunc, NumpyArray
 
 __all__ = ["CaseBaseCache", "Files", "Loaded", "load"]
 
@@ -162,6 +164,23 @@ class Loaded[V]:
         return self.size * MEMORY_FACTOR + sum(store.nbytes for store in stores)
 
 
+def _decode(
+    data: Mapping[str, bytes], folder: bool, limits: Limits
+) -> tuple[Source, Casebase[FileKey, Any], int]:
+    size = 0
+
+    for name, content in data.items():
+        size += decoded_size(name, content)
+        limits.check_bytes(size)
+
+    source, decoded = load_detected(data, folder=folder, limits=limits)
+
+    if isinstance(decoded, Polars):
+        size = max(size, int(decoded.df.estimated_size()))
+
+    return source, decoded, size
+
+
 def load(
     files: Files,
     *,
@@ -170,6 +189,7 @@ def load(
     embedder: str | None = None,
     cache: CaseBaseCache | None = None,
     key: Hashable | None = None,
+    executor: Executor | None = None,
 ) -> Loaded[Any]:
     """Loads the files and infers a configuration, or takes the case base that the cache holds for the key, which the limits bound as well.
 
@@ -183,6 +203,8 @@ def load(
         cache: Keeps loaded case bases.
         key: What identifies the content of the files in the cache, such as a path with the stats of the files.
             Without it nothing is cached.
+        executor: Decodes an xlsx file on a cache miss. Use a memory-limited process for untrusted workbooks.
+            Other formats and configuration inference run in the caller.
 
     Raises:
         cbrkit.errors.Refused: If the files are no case base or exceed the limits.
@@ -201,18 +223,18 @@ def load(
         return kept
 
     data = files if isinstance(files, Mapping) else files()
-    size = 0
 
-    for name, content in data.items():
-        size += decoded_size(name, content)
-        limits.check_bytes(size)
+    if executor is not None and not folder and any(
+        PurePath(name).suffix.lower() == ".xlsx" for name in data
+    ):
+        limits.check_bytes(sum(map(len, data.values())))
+        source, decoded, size = executor.submit(
+            _decode, dict(data), folder, limits
+        ).result()
+    else:
+        source, decoded, size = _decode(data, folder, limits)
 
-    source, decoded = load_detected(data, folder=folder, limits=limits)
     cases = frozendict(decoded)
-
-    if isinstance(decoded, Polars):
-        size = max(size, int(decoded.df.estimated_size()))
-
     config = infer(cases, source, embedder=embedder)
     loaded = Loaded(
         config=config,

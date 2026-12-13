@@ -4,10 +4,12 @@ import asyncio
 import io
 import itertools
 from collections.abc import Collection, Sequence
+from concurrent.futures import Executor
 from dataclasses import FrozenInstanceError, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, ClassVar
+from unittest.mock import Mock
 from uuid import UUID
 
 import numpy as np
@@ -468,6 +470,17 @@ def test_loaded_embeddings_belong_to_their_embedder():
 
     assert loaded.embedding_store("e", first) is store
     assert loaded.embedding_store("e", second) is not store
+
+
+def test_only_workbooks_use_the_decoder_executor() -> None:
+    executor = Mock(spec=Executor)
+    executor.submit.side_effect = TimeoutError
+    cbrkit.system.load({"cars.csv": b"price\n1\n2\n"}, executor=executor)
+
+    with pytest.raises(TimeoutError):
+        cbrkit.system.load({"cars.XLSX": b"workbook"}, executor=executor)
+
+    executor.submit.assert_called_once()
 
 
 def test_a_cached_table_meets_the_limits_of_its_files():

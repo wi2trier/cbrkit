@@ -398,7 +398,7 @@ def malformed(what: str) -> Generator[None]:
 def decoded_size(name: str, data: bytes) -> int:
     """The most bytes that the content of a file decodes to as far as known before it is decoded, at least its own size.
 
-    That is what the decoder of a packed format allocates, such as for the cells that the values of an xlsx sheet reach.
+    For xlsx this counts the unpacked workbook parts. The decoder may allocate more for the cells.
 
     Raises:
         cbrkit.errors.Refused: If the content of a packed format is malformed or a zip bomb.

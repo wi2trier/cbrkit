@@ -189,6 +189,7 @@ Revision always declares its own measure of solution quality.
 Custom measures serialize like built-in ones once they are `cbrkit.schema.serializable` and the sidecar is read with `cbrkit.schema.extend(spec.Config, Family("measure", (MyMeasure,)))`.
 
 Applications can load user files in memory with `cbrkit.system.load` and create a system with `System.from_loaded`.
+For untrusted workbooks, pass a memory-limited process pool as `executor` to `load` so it decodes xlsx files there on cache misses.
 The host can cap request costs with `cbrkit.spec.Limits`, supply its own embedders and language models, and share loaded cases and their embeddings through a `cbrkit.system.CaseBaseCache`.
 The `Loaded` record holds the cases, the schema of their queries, and the system for as long as it is cached.
 A `System` needs no specification for cases of your own: `System(storage=..., retriever=..., retainer=cbrkit.retain.Retainer(measure=..., duplicate=0.95, partition=lambda run: run.solution.passed))` returns typed outcomes whose hits hold your records, and the `partition` keeps passed and failed runs of the same task from replacing each other.

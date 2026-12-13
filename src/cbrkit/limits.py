@@ -31,7 +31,8 @@ class Limits(Model):
         dry_run: Plan the changes of retain and maintenance runs without changing the case base,
             which no request can override.
         max_bytes: Largest size of the files of a case base that `cbrkit.system.load` loads, unbounded if None,
-            as they decode, which for an xlsx or parquet file is known before it is decoded, see `cbrkit.io.decoded_size`, and for any table after.
+            checked before decoding with `cbrkit.io.decoded_size` and again for the resulting table.
+            The unpacked size of an xlsx file does not bound peak decoder memory.
         max_cases: Largest number of cases that `cbrkit.system.load` loads, unbounded if None.
         max_maintained: Largest number of cases that a maintenance run compares pairwise, unbounded if None.
     """
