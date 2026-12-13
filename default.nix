@@ -34,17 +34,17 @@ let
   };
   getCudaPkgs = attrs: lib.filter (name: lib.hasPrefix "nvidia-" name) (lib.attrNames attrs);
   cudaOverlay =
-    final: prev:
+    _: prev:
     lib.genAttrs (getCudaPkgs prev) (
       name:
-      prev.${name}.overrideAttrs (old: {
+      prev.${name}.overrideAttrs {
         autoPatchelfIgnoreMissingDeps = true;
-      })
+      }
     );
   packageOverlay =
     final: prev:
     lib.mapAttrs (name: value: prev.${name}.overrideAttrs value) {
-      torch = old: {
+      torch = {
         autoPatchelfIgnoreMissingDeps = true;
       };
       numba = old: {
@@ -53,7 +53,7 @@ let
       zlib-state = old: {
         buildInputs = (old.buildInputs or [ ]) ++ [ zlib ];
       };
-      pystemmer = old: {
+      pystemmer = {
         # https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/development/python-modules/pystemmer/default.nix
         PYSTEMMER_SYSTEM_LIBSTEMMER = "${lib.getDev libstemmer}/include";
         NIX_CFLAGS_COMPILE = [ "-I${lib.getDev libstemmer}/include" ];

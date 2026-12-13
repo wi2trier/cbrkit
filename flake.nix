@@ -18,9 +18,11 @@
     };
     pyproject-build-systems = {
       url = "github:pyproject-nix/build-system-pkgs";
-      inputs.pyproject-nix.follows = "pyproject-nix";
-      inputs.uv2nix.follows = "uv2nix";
-      inputs.nixpkgs.follows = "nixpkgs";
+      inputs = {
+        pyproject-nix.follows = "pyproject-nix";
+        uv2nix.follows = "uv2nix";
+        nixpkgs.follows = "nixpkgs";
+      };
     };
   };
   nixConfig = {
@@ -35,7 +37,6 @@
   };
   outputs =
     inputs@{
-      self,
       nixpkgs,
       flake-parts,
       systems,
@@ -63,7 +64,7 @@
               allowUnfree = true;
             };
             overlays = lib.singleton (
-              final: prev: {
+              _: _: {
                 uv = uv2nix.packages.${system}.uv-bin;
               }
             );
