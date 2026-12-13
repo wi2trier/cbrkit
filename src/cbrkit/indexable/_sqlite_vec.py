@@ -53,36 +53,56 @@ _SQLITE_VEC_METRICS: Mapping[type[SQLiteVecMetric], str] = {
 class _SQLiteVecType:
     """Per-element-type `vec0` configuration.
 
-    `value_template` wraps a bound float32-BLOB placeholder into the SQL
-    expression `vec0` expects for the declared column type, used verbatim
-    for both inserts and the KNN `MATCH` query, so storage and query stay in
+    `value` wraps a bound float32-BLOB parameter into the SQL
+    expression `vec0` expects for the declared column type, used for
+    both inserts and the KNN `MATCH` query, so storage and query stay in
     lock-step.  Embeddings are always serialized as float32, the extension
     performs any quantization at the SQL layer.
     """
 
     column_type: str
     """`vec0` element type, combined with `[dim]` (e.g. `float` -> `float[384]`)."""
-    value_template: str
-    """SQL template wrapping a placeholder (`{0}`), e.g. `vec_f32({0})`."""
+    value: Callable[[sa.BindParameter[bytes]], sa.ColumnElement[Any]]
+    """Wraps the parameter, e.g. `vec_f32(param)`."""
 
 
 _SQLITE_VEC_TYPES: Mapping[Literal["float32", "int8"], _SQLiteVecType] = {
-    "float32": _SQLiteVecType("float", "vec_f32({0})"),
-    "int8": _SQLiteVecType("int8", "vec_quantize_int8(vec_f32({0}), 'unit')"),
+    "float32": _SQLiteVecType("float", sa.func.vec_f32),
+    "int8": _SQLiteVecType(
+        "int8",
+        lambda param: sa.func.vec_quantize_int8(
+            sa.func.vec_f32(param), sa.literal_column("'unit'")
+        ),
+    ),
 }
 
 # The largest k that a vec0 KNN query accepts.
 _VEC0_MAX_K = 4096
 
-_q = sqlite.dialect().identifier_preparer.quote_identifier
+_dialect = sqlite.dialect()
+_q = _dialect.identifier_preparer.quote_identifier
+"""Quotes an identifier of the raw DDL and trigger text, the one place that does."""
+
+
+def _literal(value: str) -> str:
+    """The SQL string literal of a value, for the DDL where no parameter can stand."""
+    return str(
+        sa.literal(value, sa.String()).compile(
+            dialect=_dialect, compile_kwargs={"literal_binds": True}
+        )
+    )
 
 
 def _fts_match(query: str) -> str:
-    """An FTS5 query for the words of `query`, which must all occur, each taken literally."""
+    """An FTS5 query for the words of `query`, which must all occur, each taken literally as an FTS5 string."""
     words = ('"' + word.replace('"', '""') + '"' for word in query.split())
 
     return " ".join(words) or '""'
 
+
+_VEC_KEY = "cbrkit_key"
+_VEC_VALUE = "cbrkit_vec"
+"""The parameters of the `vec0` statements, which no column of the table may be named like."""
 
 _IN_LIMIT = 32_766
 """Most bind parameters of a statement that SQLite accepts."""
@@ -235,7 +255,8 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             **config: The other fields of the storage.
         """
         engine = create_async_engine(
-            f"sqlite+aiosqlite:///{path}", connect_args={"autocommit": False}
+            sa.URL.create("sqlite+aiosqlite", database=str(path)),
+            connect_args={"autocommit": False},
         )
         enable_sqlite_vec(engine)
 
@@ -263,9 +284,28 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         return f"{self.sa_table.name}_fingerprint"
 
     @property
-    def vector_value_sql(self) -> str:
-        """SQL template wrapping a bound float32 BLOB for the element type."""
-        return _SQLITE_VEC_TYPES[self.vector_type].value_template
+    def fingerprint_table(self) -> sa.TableClause:
+        """The table (`<table>_fingerprint`) that records what the shadows were built from, see `reconcile`."""
+        return sa.table(
+            self.fingerprint_table_name,
+            sa.column("fingerprint", sa.Text()),
+            sa.column("complete", sa.Integer()),
+        )
+
+    @property
+    def vec_table(self) -> sa.TableClause:
+        """The `vec0` shadow with its hidden `k` and `distance` columns."""
+        return sa.table(
+            self.vec_table_name,
+            sa.column(self.key, self.sa_table.c[self.key].type),
+            sa.column(self.vector_column, sa.LargeBinary()),
+            sa.column("k", sa.Integer()),
+            sa.column("distance", sa.Float()),
+        )
+
+    def vector_value(self, param: sa.BindParameter[bytes]) -> sa.ColumnElement[Any]:
+        """The expression that wraps a bound float32 BLOB for the element type."""
+        return _SQLITE_VEC_TYPES[self.vector_type].value(param)
 
     @property
     def fts_table(self) -> sa.Table:
@@ -319,7 +359,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
                         f"{name!r} is no plain identifier for a vec0 column"
                     )
 
-            columns = f"{key} {pk_type} primary key, {self.vector_column} {col_type}[{self.vector_dim}]"
+            columns = f"{key} {pk_type} primary key, {self.vector_column} {col_type}[{self.vector_dim:d}]"
             # The embedding is computed in Python, so only deletes are
             # trigger-maintained, upserts happen in _do_upsert.
             shadows += [
@@ -337,8 +377,11 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
 
         if has_sparse(self.index):
             fts = self.fts_table_name
-            tokenizer = (self.fts_tokenizer or "").replace("'", "''")
-            tok = f", tokenize='{tokenizer}'" if tokenizer else ""
+            tok = (
+                f", tokenize={_literal(self.fts_tokenizer)}"
+                if self.fts_tokenizer
+                else ""
+            )
             insert = f"INSERT INTO {_q(fts)}({_q(key)}, {_q(val)}) VALUES (new.{_q(key)}, new.{_q(val)});"
             delete = _delete(fts, key)
             # Triggers keep the FTS shadow in sync with every write path,
@@ -369,10 +412,13 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         return shadows
 
     def _create_shadows(self, sync_conn: sa.Connection, *, fit: bool = False) -> None:
+        schema = sa.table(
+            "sqlite_schema", sa.column("type"), sa.column("name"), sa.column("sql")
+        )
         stored = {
             name: (kind, sql)
             for kind, name, sql in sync_conn.execute(
-                sa.text("SELECT type, name, sql FROM sqlite_schema")
+                sa.select(schema.c.type, schema.c.name, schema.c.sql)
             )
         }
         pending = [
@@ -381,18 +427,17 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             if name not in stored
             or (fit and stored[name][1] != f"CREATE {kind} {_q(name)} {definition}")
         ]
-        fingerprint = self.fingerprint_table_name
 
-        if pending and fingerprint in stored:
-            sync_conn.execute(sa.text(f"DELETE FROM {_q(fingerprint)}"))
+        if pending and self.fingerprint_table_name in stored:
+            sync_conn.execute(sa.delete(self.fingerprint_table))
 
         for kind, name, definition in pending:
             if name in stored:
                 live_kind, _ = stored[name]
-                sync_conn.execute(sa.text(f"DROP {live_kind.upper()} {_q(name)}"))
+                sync_conn.exec_driver_sql(f"DROP {live_kind.upper()} {_q(name)}")
 
-            sync_conn.execute(
-                sa.text(f"CREATE {kind} IF NOT EXISTS {_q(name)} {definition}")
+            sync_conn.exec_driver_sql(
+                f"CREATE {kind} IF NOT EXISTS {_q(name)} {definition}"
             )
 
     @override
@@ -403,9 +448,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
     async def _lock_writers(self, conn: AsyncConnection) -> None:
         """Take the SQLite write lock before any read, including virtual table reads by triggers."""
         # The fingerprint table has no triggers, so preparing this statement needs no read lock.
-        await conn.execute(
-            sa.text(f"DELETE FROM {_q(self.fingerprint_table_name)} WHERE FALSE")
-        )
+        await conn.execute(sa.delete(self.fingerprint_table).where(sa.false()))
 
     @override
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
@@ -421,11 +464,10 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         await super()._do_upsert(conn, prepared)
 
         if has_dense(self.index):
+            vec = self.vec_table
             await conn.execute(
-                sa.text(
-                    f"DELETE FROM {_q(self.vec_table_name)} WHERE {_q(self.key)} = :key"
-                ).bindparams(self._vec_key()),
-                [{"key": row[self.key]} for row in prepared.rows],
+                sa.delete(vec).where(vec.c[self.key] == self._vec_key()),
+                [{_VEC_KEY: row[self.key]} for row in prepared.rows],
             )
             await self._insert_vectors(conn, prepared)
 
@@ -435,17 +477,21 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
         It binds through the key column's type, so the shadow stores
         the same spelling as the main table (e.g. hex for sa.Uuid).
         """
-        return sa.bindparam("key", type_=self.sa_table.c[self.key].type)
+        return sa.bindparam(_VEC_KEY, type_=self.sa_table.c[self.key].type)
 
     async def _insert_vectors(self, conn: AsyncConnection, prepared: Prepared) -> None:
         """Insert the vectors of the prepared rows into the `vec0` shadow."""
-        stmt = sa.text(
-            f"INSERT INTO {_q(self.vec_table_name)}"
-            f"({_q(self.key)}, {_q(self.vector_column)}) "
-            f"VALUES (:key, {self.vector_value_sql.format(':vec')})"
-        ).bindparams(self._vec_key())
+        vec = self.vec_table
+        stmt = sa.insert(vec).values(
+            {
+                self.key: self._vec_key(),
+                self.vector_column: self.vector_value(
+                    sa.bindparam(_VEC_VALUE, type_=sa.LargeBinary())
+                ),
+            }
+        )
         params = [
-            {"key": row[self.key], "vec": serialize_vector(vector)}
+            {_VEC_KEY: row[self.key], _VEC_VALUE: serialize_vector(vector)}
             for row, vector in zip(prepared.rows, prepared.vectors, strict=True)
         ]
 
@@ -457,27 +503,26 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
 
         A missing shadow or one with a different definition is created empty, invalidating the recorded fingerprint.
         """
-        table = self.fingerprint_table_name
+        table = self.fingerprint_table
         await conn.run_sync(self._create_shadows, fit=True)
         recorded = (
-            await conn.execute(
-                sa.text(f"SELECT fingerprint, complete FROM {_q(table)}")
-            )
+            await conn.execute(sa.select(table.c.fingerprint, table.c.complete))
         ).first()
 
         if recorded is not None and fingerprint_matches(recorded[0], fingerprint):
             return bool(recorded[1])
 
         if has_dense(self.index):
-            await conn.execute(sa.text(f"DELETE FROM {_q(self.vec_table_name)}"))
+            await conn.execute(sa.delete(self.vec_table))
 
         if has_sparse(self.index):
-            await conn.execute(sa.text(f"DELETE FROM {_q(self.fts_table_name)}"))
+            await conn.execute(sa.delete(self.fts_table))
 
-        await conn.execute(sa.text(f"DELETE FROM {_q(table)}"))
+        await conn.execute(sa.delete(table))
         await conn.execute(
-            sa.text(f"INSERT INTO {_q(table)} VALUES (:fingerprint, 0)"),
-            {"fingerprint": fingerprint_text(fingerprint)},
+            sa.insert(table).values(
+                fingerprint=fingerprint_text(fingerprint), complete=0
+            )
         )
 
         return False
@@ -485,20 +530,22 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
     @override
     async def _complete_index(self, conn: AsyncConnection) -> None:
         if has_sparse(self.index):
-            fts, key = self.fts_table_name, self.key
+            fts = self.fts_table
+            rowid = sa.literal_column("rowid")
             # A row written outside cbrkit after an interrupted rebuild has the
             # entry of its trigger besides the one of the backfill, while
             # deleting it per page would scan the unindexed key every time.
             await conn.execute(
-                sa.text(
-                    f"DELETE FROM {_q(fts)} WHERE rowid NOT IN "
-                    f"(SELECT min(rowid) FROM {_q(fts)} GROUP BY {_q(key)})"
+                sa.delete(fts).where(
+                    rowid.not_in(
+                        sa.select(sa.func.min(rowid))
+                        .select_from(fts)
+                        .group_by(fts.c[self.key])
+                    )
                 )
             )
 
-        await conn.execute(
-            sa.text(f"UPDATE {_q(self.fingerprint_table_name)} SET complete = 1")
-        )
+        await conn.execute(sa.update(self.fingerprint_table).values(complete=1))
 
     @override
     def _unindexed(self) -> sa.ColumnElement[bool]:
@@ -563,28 +610,24 @@ class SQLiteVecRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, SQLiteVec[K, 
     def _dense_stmt(self, qvec: NumpyArray, k: int | None) -> sa.Select[Any, Any, Any]:
         storage = self.storage
         main = storage.sa_table
-        match_expr = storage.vector_value_sql.format(":qvec")
-        vec, column = _q(storage.vec_table_name), _q(storage.vector_column)
+        vec = storage.vec_table
+        column = vec.c[storage.vector_column]
+        target = storage.vector_value(
+            sa.bindparam("qvec", serialize_vector(qvec), type_=sa.LargeBinary())
+        )
         metric = _SQLITE_VEC_METRICS[type(storage.metric)]
-        scan = (
-            f"SELECT {_q(storage.key)} AS knn_key, "
-            f"vec_distance_{metric}({column}, {match_expr}) AS distance FROM {vec}"
-            if k is None
-            else f"SELECT {_q(storage.key)} AS knn_key, distance FROM {vec} "
-            f"WHERE {column} MATCH {match_expr} AND k = :k"
-        )
         knn = (
-            sa.text(scan)
-            .bindparams(
-                sa.bindparam("qvec", serialize_vector(qvec), type_=sa.LargeBinary),
-                *([] if k is None else [sa.bindparam("k", k)]),
+            sa.select(
+                vec.c[storage.key].label("knn_key"),
+                getattr(sa.func, f"vec_distance_{metric}")(column, target).label(
+                    "distance"
+                ),
             )
-            .columns(
-                sa.column("knn_key", main.c[storage.key].type),
-                sa.column("distance"),
+            if k is None
+            else sa.select(vec.c[storage.key].label("knn_key"), vec.c.distance).where(
+                column.op("MATCH")(target), vec.c.k == k
             )
-            .subquery("knn")
-        )
+        ).subquery("knn")
 
         return (
             sa.select(
@@ -601,9 +644,7 @@ class SQLiteVecRetriever[K: Hashable](SQLAlchemyVectorRetriever[K, SQLiteVec[K, 
         storage = self.storage
         main = storage.sa_table
         fts = storage.fts_table
-        score = sa.func.bm25(sa.literal_column(_q(storage.fts_table_name))).label(
-            "score"
-        )
+        score = sa.func.bm25(sa.column(storage.fts_table_name)).label("score")
 
         return (
             sa.select(

@@ -3,7 +3,7 @@
 `Embedding` compares two texts by the vectors of an `Embedder` with a metric such as `Cosine`,
 where the `Embedder` names an embedding function, the one it is bound to in Python or by `cbrkit.spec.bind`,
 and `EmbeddingCache` keeps the vectors of an embedding function in a store the caller owns,
-a dict in memory or a `SQLiteStore` on disk.
+a dict in memory or a `SQLiteStore` on disk, which needs the `sql` extra.
 Local embedding functions are `SentenceTransformers`, `SparseEncoder` and `BM25Encoder`,
 and `PydanticAI` reaches every remote provider that Pydantic AI supports, with the `pydantic-ai` extra.
 The embedders of queries and documents share the fields of `Asymmetric`, so a local and a remote one are exchangeable,
@@ -33,7 +33,6 @@ from .core import (
     Embedding,
     EmbeddingCache,
     Scratch,
-    SQLiteStore,
     embed_pairs,
     for_queries,
 )
@@ -48,6 +47,7 @@ from .metrics import (
 )
 
 if TYPE_CHECKING:
+    from ._sqlite import SQLiteStore
     from .providers.bm25 import BM25Encoder
     from .providers.pydantic_ai import PydanticAI
     from .providers.sentence_transformers import SentenceTransformers
@@ -79,6 +79,7 @@ __all__ = [
 __getattr__ = EXTRAS.lazy(
     __name__,
     {
+        "SQLiteStore": "._sqlite",
         "BM25Encoder": ".providers.bm25",
         "PydanticAI": ".providers.pydantic_ai",
         "SentenceTransformers": ".providers.sentence_transformers",

@@ -1,20 +1,17 @@
 """Core embedding combinators: build, cache, concat."""
 
 import operator
-import sqlite3
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import (
-    Generator,
     Iterable,
     Iterator,
     Mapping,
     MutableMapping,
     Sequence,
 )
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import (
     Annotated,
     Any,
@@ -26,7 +23,6 @@ from typing import (
 
 import anyio.to_thread
 import numpy as np
-from pydantic_core import to_json
 
 from ...aio import gather, run_sync
 from ...helpers import BatchFunc, batchify
@@ -225,146 +221,6 @@ def _get_many[E](store: Mapping[str, E], texts: Sequence[str]) -> dict[str, E]:
     return {text: vector for text in texts if (vector := store.get(text)) is not None}
 
 
-def _quote(identifier: str) -> str:
-    """Quotes an SQL identifier, so any table name is safe in a statement."""
-    return '"' + identifier.replace('"', '""') + '"'
-
-
-def _create_table(con: sqlite3.Connection, table: str) -> None:
-    """Creates the table unless it exists, so a database that was deleted or is new works, and reads issue no DDL."""
-    if con.execute(f"PRAGMA table_info({_quote(table)})").fetchone():
-        return
-
-    # the mode persists, so losing the race to switch a new database to it is harmless
-    with suppress(sqlite3.OperationalError):
-        con.execute("PRAGMA journal_mode=WAL")
-
-    with con:
-        con.execute(
-            f"CREATE TABLE IF NOT EXISTS {_quote(table)}"
-            " (model TEXT NOT NULL, text TEXT NOT NULL, vector BLOB NOT NULL,"
-            " PRIMARY KEY (model, text)) STRICT"
-        )
-
-
-@dataclass(slots=True, frozen=True)
-class SQLiteStore(_Embeddings[NumpyArray]):
-    """Embeddings of one model by text in a table of a SQLite database, a persistent store of an `EmbeddingCache`.
-
-    Every access opens the database, which creates the file and the table when they are missing,
-    so creating the store does no I/O, and `update` writes many embeddings in one transaction.
-    The database is in WAL mode and waits for the locks of other processes, so they can share it.
-    Several models can share one table without mixing their vectors,
-    but the vectors are keyed by the model identifier only,
-    so another model served under the same identifier needs another store or table.
-
-    Args:
-        path: Path of the SQLite database.
-        model: Identifier of the embedding model.
-        table: Table of the database.
-
-    Examples:
-        >>> import tempfile
-        >>> from pathlib import Path
-        >>> path = Path(tempfile.mkdtemp()) / "cache.sqlite"
-        >>> SQLiteStore(path, "model").update({"text": np.ones(2)})
-        >>> SQLiteStore(path, "model")["text"].tolist(), len(SQLiteStore(path, "other"))
-        ([1.0, 1.0], 0)
-    """
-
-    path: Path
-    model: str
-    table: str = "embeddings"
-
-    @contextmanager
-    def _connect(self) -> Generator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.path, timeout=30)
-
-        try:
-            _create_table(con, self.table)
-
-            with con:
-                yield con
-        finally:
-            con.close()
-
-    def __getitem__(self, text: str) -> NumpyArray:
-        with self._connect() as con:
-            row = con.execute(
-                f"SELECT vector FROM {_quote(self.table)} WHERE model = ? AND text = ?",
-                (self.model, text),
-            ).fetchone()
-
-        if row is None:
-            raise KeyError(text)
-
-        return np.frombuffer(row[0], dtype=np.float64)
-
-    @override
-    def get_many(self, texts: Sequence[str], /) -> dict[str, NumpyArray]:
-        """Reads the stored embeddings of the given texts in one query, skipping missing ones."""
-        with self._connect() as con:
-            rows = con.execute(
-                f"SELECT text, vector FROM {_quote(self.table)}"
-                " WHERE model = ? AND text IN (SELECT value FROM json_each(?))",
-                (self.model, to_json(list(texts)).decode()),
-            ).fetchall()
-
-        return {text: np.frombuffer(vector, dtype=np.float64) for text, vector in rows}
-
-    def __setitem__(self, text: str, vector: NumpyArray) -> None:
-        self.update({text: vector})
-
-    @override
-    def update(
-        self,
-        other: Keyed | Iterable[tuple[str, NumpyArray]] = (),
-        /,
-        **kwargs: NumpyArray,
-    ) -> None:
-        """Writes embeddings in one transaction."""
-        vectors = dict(other, **kwargs)
-
-        with self._connect() as con:
-            con.executemany(
-                f"INSERT OR REPLACE INTO {_quote(self.table)} (model, text, vector) VALUES (?, ?, ?)",
-                [
-                    (self.model, text, np.asarray(vector, dtype=np.float64).tobytes())
-                    for text, vector in vectors.items()
-                ],
-            )
-
-    def __delitem__(self, text: str) -> None:
-        with self._connect() as con:
-            deleted = con.execute(
-                f"DELETE FROM {_quote(self.table)} WHERE model = ? AND text = ?",
-                (self.model, text),
-            ).rowcount
-
-        if not deleted:
-            raise KeyError(text)
-
-    def __iter__(self) -> Iterator[str]:
-        with self._connect() as con:
-            texts = [
-                row[0]
-                for row in con.execute(
-                    f"SELECT text FROM {_quote(self.table)} WHERE model = ?",
-                    (self.model,),
-                )
-            ]
-
-        return iter(texts)
-
-    def __len__(self) -> int:
-        with self._connect() as con:
-            return con.execute(
-                f"SELECT COUNT(*) FROM {_quote(self.table)} WHERE model = ?",
-                (self.model,),
-            ).fetchone()[0]
-
-
 _SCRATCH_LOCK = threading.Lock()
 """Guards the memory of every `Scratch`, whose operations are short, so instances stay picklable."""
 
@@ -541,7 +397,6 @@ __all__ = [
     "Embedding",
     "EmbeddingCache",
     "Keyed",
-    "SQLiteStore",
     "Scratch",
     "embed_pairs",
     "for_queries",

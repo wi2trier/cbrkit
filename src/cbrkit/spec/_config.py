@@ -39,7 +39,7 @@ from ..reuse import Reuser
 from ..revise import Reviser
 from ..schema import Model, kind_of
 from ..sim import Measure
-from ..sim.embed import Embedder, EmbeddingCache, SQLiteStore
+from ..sim.embed import Embedder, EmbeddingCache
 from ..sim.llm import LanguageModel
 from ..typing import (
     CbrFunc,
@@ -224,7 +224,8 @@ class Config(Model):
             and "measure" not in section
             and "measure" in info.data
             and (
-                info.field_name != "retrieve" or section.get("kind") == kind_of(Retriever)
+                info.field_name != "retrieve"
+                or section.get("kind") == kind_of(Retriever)
             )
         ):
             return {**section, "measure": info.data["measure"]}
@@ -240,7 +241,8 @@ class Config(Model):
             data is not None
             and isinstance(section, _PROBLEM_PHASE_TYPES)
             and (
-                not isinstance(section, Retriever) or data.get("kind") == kind_of(Retriever)
+                not isinstance(section, Retriever)
+                or data.get("kind") == kind_of(Retriever)
             )
             and section.measure is self.measure
         ):
@@ -381,6 +383,8 @@ def providers(
         )
 
         if config.providers.cache and casebase is not None:
+            from ..sim.embed import SQLiteStore
+
             func = EmbeddingCache(
                 embedder=func, store=SQLiteStore(companion(casebase, "cache"), model)
             )

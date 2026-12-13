@@ -358,7 +358,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
     async def _lock_writers(self, conn: AsyncConnection) -> None:
         """Locks the table in a mode that admits readers but no other writer."""
         table = conn.dialect.identifier_preparer.format_table(self.sa_table)
-        await conn.execute(sa.text(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
+        await conn.execute(sa.DDL(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
 
     @override
     def _keys_in(self, keys: Sequence[K]) -> Iterator[sa.ColumnElement[bool]]:
@@ -431,7 +431,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
         table = conn.dialect.identifier_preparer.format_table(self.sa_table)
 
         for change in changes:
-            conn.execute(sa.text(f"ALTER TABLE {table} {change}"))
+            conn.execute(sa.DDL(f"ALTER TABLE {table} {change}"))
 
     def _replace_column(self, conn: sa.Connection, column: sa.Column[Any]) -> None:
         """Drop a column with its indexes and add it as declared, empty or generated."""

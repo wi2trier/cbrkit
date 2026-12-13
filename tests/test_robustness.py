@@ -8,6 +8,7 @@ import threading
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -133,7 +134,9 @@ def test_csv_patch_to_a_numeric_string_key_reads_back(tmp_path):
     path.write_text("id,price\nx,1\n")
     source = cbrkit.io.Source(format="csv", key_column="id")
     storage = cbrkit.io.FileStorage(path=path, source=source)
-    patch = Patch[str, dict[str, int]](delete=["x"], upsert={"123": {"price": 1}}, expected=None)
+    patch = Patch[str, dict[str, int]](
+        delete=["x"], upsert={"123": {"price": 1}}, expected=None
+    )
 
     asyncio.run(storage.patch_index(patch))
 
@@ -190,7 +193,32 @@ def test_files_in_memory_load_like_the_files(tmp_path):
     )
 
 
+def test_embedding_cache_concurrent_first_open(tmp_path: Path) -> None:
+    pytest.importorskip("sqlalchemy")
+    from sqlalchemy import Connection, Engine, Executable, event
+    from sqlalchemy.schema import CreateTable
+
+    store = cbrkit.sim.embed.SQLiteStore(tmp_path / "cache.sqlite", "model")
+    ready = threading.Barrier(2, timeout=5)
+
+    def before_create(
+        _connection: Connection, statement: Executable, *_args: object
+    ) -> None:
+        if isinstance(statement, CreateTable):
+            ready.wait()
+
+    event.listen(Engine, "before_execute", before_create)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(len, [store, store])) == [0, 0]
+    finally:
+        event.remove(Engine, "before_execute", before_create)
+
+
 def test_embedding_cache_is_keyed_by_model(tmp_path):
+    pytest.importorskip("sqlalchemy")
+
     def embed(value):
         async def func(texts):
             return [np.full(2, value) for _ in texts]
@@ -390,6 +418,8 @@ def test_csv_rewrite_keeps_old_rows_beside_new_ones(tmp_path):
 
 
 def test_embedding_cache_persists_cases_but_not_queries(tmp_path):
+    pytest.importorskip("sqlalchemy")
+
     async def embed(texts):
         return [np.ones(2) for _ in texts]
 
@@ -634,6 +664,8 @@ def test_folder_load_bounds_total_bytes_in_memory_and_on_disk(tmp_path):
 
 
 def test_sqlite_store_survives_deleted_file(tmp_path):
+    pytest.importorskip("sqlalchemy")
+
     path = tmp_path / "cache.sqlite"
     store = cbrkit.sim.embed.SQLiteStore(path, "model")
     store.update({"a": np.ones(2)})
