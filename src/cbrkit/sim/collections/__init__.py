@@ -30,6 +30,7 @@ Example:
     0.5
 """
 
+from . import alignment, jaccard, mapping, sequence_correctness, sequence_mapping
 from .alignment import DTW, TWED, SmithWaterman
 from .jaccard import Jaccard
 from .mapping import IsolatedMapping, OptimalMapping
@@ -46,4 +47,9 @@ __all__ = [
     "SequenceMapping",
     "SmithWaterman",
     "Weight",
+    "alignment",
+    "jaccard",
+    "mapping",
+    "sequence_correctness",
+    "sequence_mapping",
 ]

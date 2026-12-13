@@ -43,7 +43,16 @@ Example:
     [('remove', 0)]
 """
 
+from . import review
 from ._maintainer import Maintainer
 from .review import CATEGORIES, Competence, Matrix, duplicates, pairwise
 
-__all__ = ["CATEGORIES", "Competence", "Maintainer", "Matrix", "duplicates", "pairwise"]
+__all__ = [
+    "CATEGORIES",
+    "Competence",
+    "Maintainer",
+    "Matrix",
+    "duplicates",
+    "pairwise",
+    "review",
+]

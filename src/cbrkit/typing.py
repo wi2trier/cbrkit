@@ -86,6 +86,7 @@ __all__ = [
     "Index",
     "JsonEntry",
     "MatrixSimFunc",
+    "Number",
     "NumpyArray",
     "PairFunc",
     "Patch",
@@ -112,6 +113,8 @@ __all__ = [
     "solution",
     "with_solution",
 ]
+
+type Number = float | int
 
 type NumpyArray = npt.NDArray[np.float64]
 """A numpy array of floats, such as an embedding."""

@@ -110,6 +110,7 @@ Example:
     ['price', 'fuel']
 """
 
+from . import pointer
 from ._cases import ObservingFunc, ValueTypedFunc, blank, case_model, normalize_query
 from ._config import (
     Config,
@@ -145,6 +146,7 @@ __all__ = [
     "leaves",
     "mark_user",
     "normalize_query",
+    "pointer",
     "providers",
     "read",
     "refine",

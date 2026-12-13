@@ -71,7 +71,7 @@ Example:
 
 from .._phase import Ranking
 from ..schema import Family
-from . import rerank
+from . import fusion, rerank, wrappers
 from ._bm25 import BM25
 from ._embedding import Semantic
 from ._nested import NestedRetriever
@@ -104,5 +104,7 @@ __all__ = [
     "Transpose",
     "as_groups",
     "fuse",
+    "fusion",
     "rerank",
+    "wrappers",
 ]

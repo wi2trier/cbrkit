@@ -18,7 +18,7 @@ Functions:
 
 CBRkit-specific Metrics:
 - `correctness`: Measures how well the ranking preserves relevance ordering (-1 to 1).
-- `completeness`: Measures what fraction of relevance pairs are preserved (0 to 1).
+- `completeness`: Measures the fraction of pairs with distinct relevance that receive distinct scores (0 to 1).
 - `kendall_tau`: Kendall's tau between relevance and retrieval scores (-1 to 1).
 - `mean_score`: Mean retrieval score of the top-k results.
 
@@ -32,6 +32,7 @@ Example:
     1.0
 """
 
+from . import retrieval
 from ._compute import compute, compute_score_metrics
 from ._metrics import DEFAULT_METRICS, Metric, MetricName, generate_metrics
 from ._qrels import similarities_to_qrels
@@ -49,6 +50,7 @@ __all__ = [
     "concordances",
     "evaluate",
     "generate_metrics",
+    "retrieval",
     "similarities_to_qrels",
     "to_qrels",
 ]

@@ -78,7 +78,10 @@ Example:
     >>> graph_sim = Astar(node_measure=Equality())
 """
 
-from . import astar
+from typing import TYPE_CHECKING
+
+from ..._lazy import EXTRAS
+from . import alignment, astar, brute_force, greedy, lap, qap
 from ._base import BaseGraphSimFunc, PairSimilarities
 from ._dfs import DFS
 from ._matchers import (
@@ -107,6 +110,9 @@ from .brute_force import BruteForce
 from .greedy import Greedy
 from .lap import LAP
 from .qap import QAP
+
+if TYPE_CHECKING:
+    from . import bpmn
 
 __all__ = [
     "DFS",
@@ -137,5 +143,14 @@ __all__ = [
     "UniqueMatches",
     "VF2Networkx",
     "VF2Rustworkx",
+    "alignment",
     "astar",
+    "bpmn",
+    "brute_force",
+    "greedy",
+    "lap",
+    "qap",
 ]
+
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(__name__, submodules=__all__)

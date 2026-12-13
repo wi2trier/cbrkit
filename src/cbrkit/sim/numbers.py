@@ -10,9 +10,8 @@ import scipy
 from pydantic import Field
 
 from ..schema import serializable
-from ..typing import ColumnSimFunc, JsonEntry, NumpyArray
+from ..typing import ColumnSimFunc, JsonEntry, Number, NumpyArray
 
-type Number = float | int
 type Numbers = npt.NDArray[np.number]
 
 __all__ = ["Exponential", "Linear", "LinearInterval", "Sigmoid", "Threshold"]
@@ -44,9 +43,7 @@ def _arrays(
     x, y = _array(cases), _array(queries)
 
     # A mixed column may already have rounded a large integer to the boundary.
-    if any(
-        np.any(column >= 2**53) or np.any(column <= -(2**53)) for column in (x, y)
-    ):
+    if any(np.any(column >= 2**53) or np.any(column <= -(2**53)) for column in (x, y)):
         return np.asarray(cases, dtype=object), np.asarray(queries, dtype=object)
 
     return x, y

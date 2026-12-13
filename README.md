@@ -37,6 +37,10 @@ The [documentation](https://wi2trier.github.io/cbrkit/) is also available as [ll
 
 ## Modules
 
+Import `cbrkit` once to access public submodules such as `cbrkit.sim.graphs.bpmn` and `cbrkit.system.api`.
+`dir()` lists them before use, and accessing an integration with a missing dependency names the extra to install.
+Wildcard imports load every public name in the package and may require additional extras.
+
 - `cbrkit.io`: Imports and exports case bases as csv, json, jsonl, parquet and yaml files, reads toml, xlsx and xml files, folders of JSON, BPMN (with the `bpmn` extra) or text files, a single text file, data frames, and SQL queries, refusing malformed or oversized ones with `cbrkit.errors.Refused`.
 - `cbrkit.sim`: Similarity measures for numbers, dates, strings, collections, embeddings, graphs, and taxonomies, aggregated by `AttributeValue` and `Aggregator`.
 - `cbrkit.adapt`: Adaptation functions that modify a case to suit a query, including a rewrite by a language model.

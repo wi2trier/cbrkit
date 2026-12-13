@@ -72,6 +72,10 @@ and only read-only operations take a REST request without a JSON body.
 For agents and retrieval-augmented generation over case bases, see exar.
 """
 
+from typing import TYPE_CHECKING
+
+from .._lazy import EXTRAS
+from . import core
 from ._describe import Attribute, Description
 from ._loaded import CaseBaseCache, Files, Loaded, load
 from ._operations import (
@@ -86,6 +90,9 @@ from ._operations import (
     tool_signature,
 )
 from .core import Outcome, Plan, System
+
+if TYPE_CHECKING:
+    from . import api, mcp
 
 __all__ = [
     "OPERATIONS",
@@ -102,8 +109,14 @@ __all__ = [
     "Outcome",
     "Plan",
     "System",
+    "api",
+    "core",
     "load",
+    "mcp",
     "operations",
     "plain",
     "tool_signature",
 ]
+
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(__name__, submodules=__all__)

@@ -28,8 +28,8 @@ LAYERS: tuple[frozenset[str], ...] = (
     frozenset({"cycle", "eval", "indexable"}),
     frozenset({"spec"}),
     frozenset({"system"}),
-    frozenset({"__init__"}),
     frozenset({"cli"}),
+    frozenset({"__init__"}),
     frozenset({"__main__"}),
 )
 ROOT = Path(cbrkit.__file__).parent

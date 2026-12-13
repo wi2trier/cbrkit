@@ -3,13 +3,9 @@ from typing import Annotated, override
 
 from ..schema import serializable
 from ..sim.pooling import POOLINGS, Mean
-from ..typing import PairFunc, PoolingFunc
+from ..typing import Number, PairFunc, PoolingFunc
 
-type Number = float | int
-
-__all__ = [
-    "Aggregate",
-]
+__all__ = ["Aggregate"]
 
 
 @serializable

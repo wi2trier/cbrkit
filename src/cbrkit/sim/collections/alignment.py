@@ -16,6 +16,7 @@ from ._common import empty_mapping, similarity_matrix
 __all__ = [
     "DTW",
     "TWED",
+    "BaseElasticSimFunc",
     "SmithWaterman",
 ]
 

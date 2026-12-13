@@ -1,7 +1,7 @@
 """Hints at the extras that install optional dependencies, and lazy exports of the names that need them."""
 
 import sys
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -79,7 +79,11 @@ class Extras:
         )
 
     def lazy(
-        self, module_name: str, exports: Mapping[str, str]
+        self,
+        module_name: str,
+        exports: Mapping[str, str] | None = None,
+        *,
+        submodules: Collection[str] = (),
     ) -> Callable[[str], Any]:
         """The PEP 562 `__getattr__` of a module that imports each of its exports on first access.
 
@@ -87,16 +91,24 @@ class Extras:
         and a missing extra surfaces on attribute access as an `AttributeError` that names it, caused by a `MissingExtra`.
         A `from module import name` turns that into a plain `ImportError` without the hint,
         since the import statement discards the message of the `AttributeError`.
-        An export must not share its name with a submodule of its package.
+        Exported symbols and submodules must have distinct names.
 
         Args:
             module_name: `__name__` of the calling module.
             exports: The name of each export mapped to the module that defines it, relative to the calling module.
+            submodules: Public module names, or __all__ when the other names are already bound.
         """
         module = sys.modules[module_name]
+        symbols = exports or {}
+        modules = set(submodules).difference(vars(module), symbols)
+
+        def __dir__() -> list[str]:
+            return sorted(vars(module).keys() | symbols.keys() | modules)
+
+        module.__dir__ = __dir__
 
         def __getattr__(name: str) -> Any:
-            if name not in exports:
+            if name not in symbols and name not in modules:
                 raise AttributeError(
                     f"module {module_name!r} has no attribute {name!r}",
                     name=name,
@@ -105,8 +117,11 @@ class Extras:
 
             try:
                 with self.hint(f"{module_name}.{name}"):
+                    if name in modules:
+                        return import_module(f".{name}", module_name)
+
                     value = getattr(
-                        import_module(exports[name], module.__package__), name
+                        import_module(symbols[name], module.__package__), name
                     )
             except MissingExtra as e:
                 raise AttributeError(str(e), name=name, obj=module) from e

@@ -15,6 +15,7 @@ __all__ = [
     "Equality",
     "Static",
     "Table",
+    "TableKey",
     "TypeEquality",
 ]
 

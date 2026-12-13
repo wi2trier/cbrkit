@@ -7,14 +7,15 @@
 """
 
 import logging
-from importlib import import_module
-from types import ModuleType
 from typing import TYPE_CHECKING
+
+from ._lazy import EXTRAS
 
 if TYPE_CHECKING:
     from . import (
         adapt,
         aio,
+        cli,
         cycle,
         errors,
         eval,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 __all__ = [
     "adapt",
     "aio",
+    "cli",
     "cycle",
     "errors",
     "eval",
@@ -62,10 +64,5 @@ __all__ = [
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-
-def __getattr__(name: str) -> ModuleType:
-    """Imports a submodule on first access, so importing one submodule never loads the others."""
-    if name not in __all__:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    return import_module(f".{name}", __name__)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(__name__, submodules=__all__)

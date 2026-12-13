@@ -14,6 +14,9 @@ from ..collections import DTW, TWED, SmithWaterman
 from ._base import BaseGraphSimFunc, PairSim, PairSimilarities, extend_maximal
 
 __all__ = [
+    "AlignedNode",
+    "Aligner",
+    "BaseAlignmentSimFunc",
     "GraphDTW",
     "GraphSmithWaterman",
     "GraphTWED",

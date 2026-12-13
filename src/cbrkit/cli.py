@@ -17,10 +17,12 @@ from typing import Annotated, Any
 from pydantic import ValidationError
 from pydantic_core import to_json
 
-from . import io, spec
 from ._lazy import EXTRAS
 from .aio import run_sync
 from .errors import Error, MissingExtra
+from .io import companion, detect, load
+from .spec import Config, read, write
+from .spec import infer as infer_config
 from .system import OPERATIONS, Definition, System
 
 with EXTRAS.hint("The cbrkit command line"):
@@ -65,7 +67,7 @@ def _installed(feature: str) -> Generator[None]:
 
 
 def _load(casebase: Path, config: Path | None) -> System[Any, Any]:
-    sidecar = config or io.companion(casebase, "sidecar")
+    sidecar = config or companion(casebase, "sidecar")
 
     if not sidecar.exists():
         raise _fail(
@@ -134,17 +136,17 @@ def infer(
 ) -> None:
     """Infers the measure of a case base and writes or merges its sidecar file."""
     try:
-        path = io.companion(casebase, "sidecar")
-        saved = spec.read(path) if path.exists() else None
+        path = companion(casebase, "sidecar")
+        saved = read(path) if path.exists() else None
 
         # a saved source stays unless the user names a key column
         if saved is not None and key_column is None:
             source, given = saved.source, None
         else:
-            source = given = io.detect(casebase, key_column=key_column)
+            source = given = detect(casebase, key_column=key_column)
 
-        config = spec.infer(
-            io.load(casebase, source),
+        config = infer_config(
+            load(casebase, source),
             given,
             saved,
             embedder=embedder,
@@ -152,7 +154,7 @@ def infer(
         )
 
         if config != saved:
-            spec.write(path, config)
+            write(path, config)
     except (OSError, ValidationError, Error) as error:
         raise _fail(error) from error
 
@@ -166,7 +168,7 @@ def schema(
     ] = None,
 ) -> None:
     """Prints the JSON Schema of sidecar files."""
-    schema = to_json(spec.Config.model_json_schema(), indent=2).decode()
+    schema = to_json(Config.model_json_schema(), indent=2).decode()
 
     if output is None:
         typer.echo(schema)

@@ -199,9 +199,10 @@ class Fit[V](BatchFunc[V, float]):
         ]
 
 
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "PydanticAI": "._pydantic_ai",
-    },
-)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(
+        __name__,
+        {
+            "PydanticAI": "._pydantic_ai",
+        },
+    )

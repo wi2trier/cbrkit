@@ -26,6 +26,7 @@ Example:
 from typing import TYPE_CHECKING
 
 from ..._lazy import EXTRAS
+from . import core, metrics
 from .core import (
     Asymmetric,
     Concat,
@@ -47,6 +48,7 @@ from .metrics import (
 )
 
 if TYPE_CHECKING:
+    from . import models, providers
     from ._sqlite import SQLiteStore
     from .providers.bm25 import BM25Encoder
     from .providers.pydantic_ai import PydanticAI
@@ -72,17 +74,23 @@ __all__ = [
     "SparseCosine",
     "SparseDot",
     "SparseEncoder",
+    "core",
     "embed_pairs",
     "for_queries",
+    "metrics",
+    "models",
+    "providers",
 ]
 
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "SQLiteStore": "._sqlite",
-        "BM25Encoder": ".providers.bm25",
-        "PydanticAI": ".providers.pydantic_ai",
-        "SentenceTransformers": ".providers.sentence_transformers",
-        "SparseEncoder": ".providers.sparse_encoder",
-    },
-)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(
+        __name__,
+        {
+            "SQLiteStore": "._sqlite",
+            "BM25Encoder": ".providers.bm25",
+            "PydanticAI": ".providers.pydantic_ai",
+            "SentenceTransformers": ".providers.sentence_transformers",
+            "SparseEncoder": ".providers.sparse_encoder",
+        },
+        submodules=("models", "providers"),
+    )

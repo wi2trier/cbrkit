@@ -30,7 +30,7 @@ from typing import Annotated
 
 from ..schema import Family, V
 from ..typing import AdaptationFunc
-from . import generic, llm, numbers, strings
+from . import attribute_value, generic, llm, numbers, strings
 from .attribute_value import AttributeValueAdaptation
 
 ADAPTATIONS = Family(
@@ -55,6 +55,7 @@ __all__ = [
     "ADAPTATIONS",
     "Adaptation",
     "AttributeValueAdaptation",
+    "attribute_value",
     "generic",
     "llm",
     "numbers",

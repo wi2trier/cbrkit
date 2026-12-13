@@ -66,6 +66,8 @@ from typing import Annotated
 from ..schema import Family, S, V
 from ..typing import SimFunc
 from . import (
+    aggregator,
+    attribute_value,
     collections,
     dates,
     embed,
@@ -76,6 +78,7 @@ from . import (
     pooling,
     strings,
     taxonomy,
+    wrappers,
 )
 from ._explain import explain
 from .aggregator import Aggregator
@@ -151,6 +154,8 @@ __all__ = [
     "Combine",
     "Measure",
     "Transpose",
+    "aggregator",
+    "attribute_value",
     "collections",
     "dates",
     "embed",
@@ -162,4 +167,5 @@ __all__ = [
     "pooling",
     "strings",
     "taxonomy",
+    "wrappers",
 ]

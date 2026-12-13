@@ -64,14 +64,27 @@ def test_exports_resolve() -> None:
 
 
 def test_package_exports_every_public_module() -> None:
-    modules = {
+    assert set(cbrkit.__all__) == {
         info.name
         for info in pkgutil.iter_modules(cbrkit.__path__)
         if not info.name.startswith("_")
     }
+    packages = [cbrkit]
 
-    assert set(cbrkit.__all__) == modules - {"cli"}
-    assert all(isinstance(getattr(cbrkit, name), ModuleType) for name in cbrkit.__all__)
+    while packages:
+        package = packages.pop()
+
+        for _, name, is_package in pkgutil.iter_modules(package.__path__):
+            if name.startswith("_"):
+                continue
+
+            assert name in package.__all__ and name in dir(package)
+            module = getattr(package, name)
+
+            assert isinstance(module, ModuleType)
+
+            if is_package:
+                packages.append(module)
 
 
 def test_missing_extra() -> None:
@@ -80,7 +93,12 @@ def test_missing_extra() -> None:
         "import sys\n"
         "sys.modules['sentence_transformers'] = None\n"
         "import cbrkit\n"
+        "providers = cbrkit.sim.embed.providers\n"
+        "assert 'sentence_transformers' in dir(providers)\n"
+        "assert 'sentence_transformers' not in vars(providers)\n"
+        "assert not hasattr(providers, 'sentence_transformers')\n"
         "rerank = cbrkit.retrieve.rerank\n"
+        "assert 'CrossEncoder' in dir(rerank) and 'CrossEncoder' not in vars(rerank)\n"
         "assert hasattr(rerank, 'HTTP') and not hasattr(rerank, 'CrossEncoder')\n"
         "try:\n"
         "    rerank.CrossEncoder\n"

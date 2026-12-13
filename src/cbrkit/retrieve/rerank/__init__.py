@@ -25,10 +25,11 @@ __all__ = [
     "Rerank",
 ]
 
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "CrossEncoder": "._cross_encoder",
-        "HTTP": "._http",
-    },
-)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(
+        __name__,
+        {
+            "CrossEncoder": "._cross_encoder",
+            "HTTP": "._http",
+        },
+    )
