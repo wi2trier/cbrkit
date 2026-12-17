@@ -39,7 +39,7 @@ with EXTRAS.hint("cbrkit.system.api"):
     from starlette.responses import PlainTextResponse
     from starlette.types import ASGIApp, Receive, Scope, Send
 
-__all__ = ["app", "loopback", "router"]
+__all__ = ["app", "loopback"]
 
 # Only these and the allowed hosts may be named by the Host header, which keeps DNS rebinding away from a local server.
 _LOOPBACK = ("localhost", "127.0.0.1", "[::1]")
@@ -128,7 +128,7 @@ def _endpoint[K, V](
     return with_signature(endpoint, inspect.Signature([parameter]))
 
 
-def router[K, V](system: System[K, V]) -> APIRouter:
+def _router[K, V](system: System[K, V]) -> APIRouter:
     """The routes of the operations that the specification of a system enables.
 
     Args:
@@ -176,16 +176,16 @@ def app[K, V](
 
     Args:
         system: The system that runs the operations.
-        token: Bearer token required by every request except `GET /health` and the documentation, none if None.
+        token: Bearer token required by every request except `GET /health` and the documentation.
         max_body: Largest request body in bytes.
         allowed_hosts: Host names that the Host header may hold besides `localhost`, `127.0.0.1`, and `[::1]`,
             such as those of a reverse proxy, `*.example.com` for its subdomains, or `["*"]` for any.
         mcp: Mount the MCP server of `cbrkit.system.mcp` at `/mcp`, which requires the `mcp` extra.
-        insecure: Serve operations that write the case base without a token.
+        insecure: Explicitly allow anonymous access to the configured operations.
         max_concurrent: Most POST requests, which run the operations of REST and MCP, that run at once, the others wait.
 
     Raises:
-        ValueError: If the token is empty, the system has operations that write the case base, but there is neither a token nor `insecure`,
+        ValueError: If the token is empty, neither a token nor `insecure` was supplied,
             an allowed host holds a wildcard other than a leading `*.` or a lone `*`, or `max_concurrent` is below one.
     """
     if max_concurrent < 1:
@@ -202,19 +202,15 @@ def app[K, V](
             f"An allowed host has a wildcard only as a leading `*.` or as `*` alone, not {invalid}"
         )
 
-    if (
-        token is None
-        and not insecure
-        and not all(operation.read_only for operation in operations(system))
-    ):
-        raise ValueError("Write operations need a token or insecure")
+    if token is None and not insecure:
+        raise ValueError("HTTP operations need a token or insecure")
 
     mcp_app = None
 
     if mcp:
         from .mcp import server
 
-        mcp_app = server(system).http_app(path="/")
+        mcp_app = server(system, public=True).http_app(path="/")
 
     api = FastAPI(
         strict_content_type=True,
@@ -223,7 +219,7 @@ def app[K, V](
         version=version("cbrkit"),
         lifespan=mcp_app.lifespan if mcp_app is not None else None,
     )
-    api.include_router(router(system))
+    api.include_router(_router(system))
     api.add_api_route("/health", lambda: {"status": "ok"}, methods=["GET"])
     api.add_api_route(
         "/config",

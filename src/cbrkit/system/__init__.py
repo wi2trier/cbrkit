@@ -63,10 +63,10 @@ The MCP server has one tool per operation, annotated as read-only unless it writ
 and as destructive if a run may replace or remove stored cases.
 `cbrkit serve` binds to the loopback address and accepts only loopback addresses in the Host header by default,
 which `--allowed-host` extends, for example with the name of a reverse proxy.
-It refuses a public address or write operations without a bearer token (`CBRKIT_TOKEN`), which every route but `GET /health` and the documentation requires,
+It refuses anonymous access by default and requires a bearer token (`CBRKIT_TOKEN`), which every route but `GET /health` and the documentation requires,
 and limits the request body size.
 `cbrkit.system.api.app` and `cbrkit.system.mcp.server` return the ASGI app and the FastMCP server
-to compose with an application of the host, the app refusing write operations without a token unless `insecure`,
+to compose with an application of the host, the app refusing operations without a token unless `insecure`,
 and only read-only operations take a REST request without a JSON body.
 `operations` gives them the `Operation` records, which a host mounts as the tools of an agent through `Operation.function`.
 For agents and retrieval-augmented generation over case bases, see exar.

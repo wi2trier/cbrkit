@@ -193,6 +193,9 @@ def test_hosts_docs_and_missing_bodies():
         spec.infer(CASES, cbrkit.io.Source(format="csv")),
         cbrkit.indexable.InMemory(CASES, key_type=int),
     )
+    with pytest.raises(ValueError, match="token"):
+        app(system)
+
     proxied = TestClient(
         app(system, allowed_hosts=["proxy.example"], insecure=True),
         base_url="http://proxy.example",

@@ -11,6 +11,7 @@ from cbrkit.system import System, operations
 fastmcp = pytest.importorskip("fastmcp")
 
 from mcp.types import TextResourceContents
+from starlette.testclient import TestClient
 
 from cbrkit.system.api import app
 from cbrkit.system.mcp import server
@@ -41,6 +42,38 @@ def test_tools_match_the_routes():
             return tools, result, config
 
     tools, result, config = asyncio.run(run())
+    with TestClient(server(system).http_app(path="/mcp")) as http:
+        assert http.post("/mcp").status_code == 401
+        assert (
+            http.post("/mcp", headers={"Authorization": "Bearer x"}).status_code == 401
+        )
+
+    with pytest.raises(ValueError, match="token"):
+        app(system, mcp=True)
+
+    api = app(system, token="secret", mcp=True)
+
+    with TestClient(api, base_url="http://localhost") as http:
+        assert http.post("/mcp/").status_code == 401
+        response = http.post(
+            "/mcp/",
+            headers={
+                "Authorization": "Bearer secret",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
+        assert response.status_code == 200
+
     routes = app(system, insecure=True).openapi()["paths"]
 
     assert {f"/{name}" for name in tools} == set(routes) - {"/health", "/config"}

@@ -25,6 +25,7 @@ with EXTRAS.hint("cbrkit.system.mcp"):
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
     from fastmcp.resources import TextResource
+    from fastmcp.server.auth import StaticTokenVerifier
     from fastmcp.tools import FunctionTool, ToolResult
     from mcp_types import ToolAnnotations
 
@@ -59,14 +60,15 @@ class _OperationTool(FunctionTool):
         return ToolResult(structured_content=raw_value.model_dump(mode="json"))
 
 
-def server[K, V](system: System[K, V]) -> FastMCP:
+def server[K, V](system: System[K, V], *, public: bool = False) -> FastMCP:
     """An MCP server with the operations that the specification of a system enables.
 
     Run it over stdio with `server(system).run()`,
-    or mount `server(system).http_app(path="/")` in an ASGI app as `cbrkit.system.api.app` does.
+    or use `cbrkit.system.api.app` with a token to serve MCP over HTTP.
 
     Args:
         system: The system that runs the operations.
+        public: Explicitly allow HTTP transport when the host handles access.
     """
     enabled = operations(system)
     tools = [
@@ -81,8 +83,10 @@ def server[K, V](system: System[K, V]) -> FastMCP:
         )
         for operation in enabled
     ]
+    # A local server accepts no HTTP credentials. The mounted API authenticates upstream.
     mcp = FastMCP(
         "cbrkit",
+        auth=None if public else StaticTokenVerifier(tokens={}),
         instructions=_instructions(enabled),
         tools=tools,
         mask_error_details=True,

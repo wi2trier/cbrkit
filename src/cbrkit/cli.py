@@ -202,9 +202,7 @@ def serve(
     ] = None,
     insecure: Annotated[
         bool,
-        typer.Option(
-            help="Allow a public address or write operations without a token."
-        ),
+        typer.Option(help="Explicitly allow anonymous HTTP access, including writes."),
     ] = False,
     max_concurrent: Annotated[
         int,
@@ -222,9 +220,6 @@ def serve(
 
     # An empty token would accept the bare `Bearer ` header, so it is none.
     token = token or None
-
-    if token is None and not insecure and not loopback(host):
-        raise _fail("a public address needs --token or --insecure")
 
     with _installed("The MCP server of `cbrkit serve` (disable it with --no-mcp)"):
         try:

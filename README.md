@@ -231,11 +231,11 @@ Search, lookup and replacement use the same scope, and narrowing it can only rem
 
 Requests only carry cases, queries, keys and numbers, never paths or code, and every change of the case base is planned on the server from the sidecar.
 `cbrkit infer` adds a `retain` section for formats that can be exported.
-`serve` requires a token for enabled write operations and every public address, which a read-only case base, such as a folder, never enables.
+`serve` requires a token even for read-only case bases on loopback unless you explicitly pass `--insecure`.
 `CBRKIT_TOKEN` keeps the token out of the process list.
 Without the `mcp` extra, pass `--no-mcp`.
 Requests are only accepted for loopback addresses unless `--allowed-host` names the host, such as that of a reverse proxy.
-`cbrkit.system` describes the routes, tools, status codes and security defaults, and `cbrkit.system.api.app` returns the ASGI app to compose with your own application, which likewise needs a token or `insecure=True` for write operations, see [examples/cars_system.py](https://github.com/wi2trier/cbrkit/blob/main/examples/cars_system.py).
+`cbrkit.system` describes the routes, tools, status codes and security defaults, and `cbrkit.system.api.app` returns the ASGI app to compose with your own application, which likewise needs a token or explicit `insecure=True`, see [examples/cars_system.py](https://github.com/wi2trier/cbrkit/blob/main/examples/cars_system.py).
 
 ## Logging
 
