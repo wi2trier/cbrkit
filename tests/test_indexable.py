@@ -748,7 +748,17 @@ async def test_sql_scope_restricts_reads_and_writes(
     assert await alice.get_index() == rows("alice", "green car")
     assert await bob.get_index() == rows("bob", "red car")
 
-    retriever = SQLiteVecRetriever(storage=alice)
+    reader = alice.reader(scope=sa.true())
+    writer = alice.writer(scope=sa.true())
+    assert not hasattr(reader, "patch_index") and not hasattr(reader, "engine")
+    assert not hasattr(writer, "reconcile")
+    assert await reader.get_cases(["bob:0"]) == {}
+    assert await writer.narrow(table.c.owner == "bob").get_keys() == []
+    with pytest.raises(Refused):
+        await writer.replace(rows("bob", "stolen"))
+
+    retriever = reader.retriever()
+    assert not hasattr(retriever, "storage")
     _, sm = (await retriever([Batch(Unbounded(), "car")]))[0]
     assert set(sm) == {"alice:0"}
 

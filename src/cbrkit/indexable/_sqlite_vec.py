@@ -21,7 +21,7 @@ from sqlalchemy.pool import ConnectionPoolEntry, PoolProxiedConnection
 from ..helpers import dist2sim
 from ..sim.embed.metrics import Cosine, Euclidean, Manhattan
 from ..typing import FilePath, NumpyArray
-from ._retriever import has_dense, has_sparse
+from ._retriever import Search, has_dense, has_sparse
 from ._sql import (
     Prepared,
     SQLStorage,
@@ -429,6 +429,12 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             sync_conn.exec_driver_sql(
                 f"CREATE {kind} IF NOT EXISTS {_q(name)} {definition}"
             )
+
+    @override
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> SQLiteVecRetriever[K]:
+        return SQLiteVecRetriever(storage=self, search=search, limit=limit)
 
     @override
     def _insert(self) -> sqlite.Insert:

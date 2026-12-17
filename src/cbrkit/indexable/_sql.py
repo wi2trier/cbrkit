@@ -33,7 +33,15 @@ from .._shared.aio import shielded, task_group
 from .._shared.keys import new_keys
 from .._shared.models import derive
 from ..errors import Refused
-from ..typing import Casebase, EmbeddingFunc, NumpyArray, Patch
+from ..typing import (
+    Batch,
+    Casebase,
+    CbrFunc,
+    EmbeddingFunc,
+    NumpyArray,
+    Patch,
+    Selection,
+)
 from ._common import RowCodec
 from ._retriever import Dense, Search, check_embedder, dense_embedder, embed_texts
 
@@ -516,8 +524,14 @@ class SQLStorage[K: Hashable, V = str](ABC):
 
         return await embed_texts(embedder, [row[self.text_column] for row in rows])
 
-    async def prepare(self, data: Casebase[K, V], /) -> Prepared:
-        """Encode and embed `data` without opening a transaction.
+    async def prepare(
+        self,
+        data: Casebase[K, V],
+        /,
+        *,
+        reuse: sa.ColumnElement[bool] | None = None,
+    ) -> Prepared:
+        """Encode and embed `data` before writing, optionally reusing matching vectors where supported.
 
         A write of the result then holds its transaction, and any lock of the caller, only for the write itself.
         Embedding the batch against a GPU or a remote API takes seconds,
@@ -612,6 +626,20 @@ class SQLStorage[K: Hashable, V = str](ABC):
         """Whether the `scope` restricts the storage to some rows of its table."""
         return self._scope is not None
 
+    @abstractmethod
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> CbrFunc[K, str]:
+        """Bind retrieval to this storage and its current scope."""
+
+    def reader(self, *, scope: sa.ColumnElement[bool]) -> SQLReader[K, V]:
+        """Grant search and reads only within the intersection with `scope`."""
+        return SQLReader(self.narrow(scope))
+
+    def writer(self, *, scope: sa.ColumnElement[bool]) -> SQLWriter[K, V]:
+        """Grant reads and changes within the intersection with `scope`."""
+        return SQLWriter(self.narrow(scope))
+
     def narrow(self, where: sa.ColumnElement[bool]) -> Self:
         """This storage restricted to its rows that also match `where`.
 
@@ -644,7 +672,9 @@ class SQLStorage[K: Hashable, V = str](ABC):
         stmt = sa.select(outside).select_from(self.sa_table).where(self.in_keys(keys))
 
         if (await conn.execute(stmt)).scalar():
-            raise Refused("A write must not touch rows outside the scope of the storage")
+            raise Refused(
+                "A write must not touch rows outside the scope of the storage"
+            )
 
     # -- reading --------------------------------------------------------------
 
@@ -866,9 +896,81 @@ class SQLStorage[K: Hashable, V = str](ABC):
             yield Prepared(rows, await self._embed(rows))
 
 
+@dataclass(slots=True, frozen=True)
+class _Search[K]:
+    """A storage search that keeps the underlying writer private."""
+
+    _run: CbrFunc[K, str]
+    searches_storage: ClassVar[bool] = True
+
+    async def __call__(
+        self, batches: Sequence[Batch[K, str]], /
+    ) -> Sequence[Selection[K, str]]:
+        return await self._run(batches)
+
+
+@dataclass(slots=True, frozen=True)
+class SQLReader[K: Hashable, V]:
+    """A scoped SQL index with no mutation or administration methods."""
+
+    _storage: SQLStorage[K, V]
+
+    def __post_init__(self) -> None:
+        if not self._storage.is_scoped:
+            raise ValueError("A SQL reader requires a row scope")
+
+    @property
+    def key_type(self) -> type[K]:
+        """Type of the keys of this index."""
+        return self._storage.key_type
+
+    def narrow(self, where: sa.ColumnElement[bool]) -> Self:
+        """Further restrict the rows without changing the available operations."""
+        return replace(self, _storage=self._storage.narrow(where))
+
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> CbrFunc[K, str]:
+        """Bind a search to the same rows as every other read."""
+        return _Search(self._storage.retriever(search=search, limit=limit))
+
+    async def get_index(self) -> Casebase[K, V]:
+        """Read all visible cases."""
+        return await self._storage.get_index()
+
+    async def get_keys(self) -> Collection[K]:
+        """Read the visible keys."""
+        return await self._storage.get_keys()
+
+    async def get_cases(self, keys: Collection[K], /) -> Casebase[K, V]:
+        """Read visible cases among the requested keys."""
+        return await self._storage.get_cases(keys)
+
+
+@dataclass(slots=True, frozen=True)
+class SQLWriter[K: Hashable, V](SQLReader[K, V]):
+    """A scoped SQL storage which can change cases but cannot manage the table."""
+
+    async def patch_index(self, patch: Patch[K, V], /) -> Sequence[K]:
+        """Apply changes atomically within this scope."""
+        return await self._storage.patch_index(patch)
+
+    async def prepare(self, data: Casebase[K, V], /) -> Prepared:
+        """Prepare a replacement, reusing embeddings within the scope where supported."""
+        return await self._storage.prepare(data, reuse=sa.true())
+
+    async def replace(
+        self, data: Casebase[K, V] | Prepared, /, *, conn: AsyncConnection | None = None
+    ) -> Collection[K]:
+        """Replace only the granted rows and return their old keys."""
+        return await self._storage.replace_where(sa.true(), data, conn=conn)
+
+
 __all__ = [
     "Prepared",
+    "SQLReader",
     "SQLStorage",
+    "SQLWriter",
     "StorageScope",
     "Unscoped",
     "build_table",

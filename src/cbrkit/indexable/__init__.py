@@ -13,7 +13,9 @@ and the storages share their defaults, such as the table `"cases"` with the colu
 The SQL storages create the schema objects that cbrkit owns with `create`,
 and `reconcile` fits their search index to its declaration and rebuilds it from the stored rows once its fingerprint changed, such as after the embedder.
 Their required `scope` restricts them to the rows matching an expression, so one table backs many storages, such as one per user,
-`narrow` restricts one over a table or model of the host further, and only an indexer that writes every scope's rows holds one of `Unscoped.TABLE`.
+and only an indexer that writes every scope's rows holds one of `Unscoped.TABLE`.
+For a host table, `reader(scope=...)` hands out only scoped lookups and retrieval.
+`writer(scope=...)` adds scoped mutations, and `narrow` intersects a grant with another predicate.
 Storages with a search index are searched by their retrievers, such as `PgvectorRetriever(storage=...)`,
 so several retrievers with different settings can share one storage,
 and such a retriever comes first in a run without a source.
@@ -86,7 +88,7 @@ if TYPE_CHECKING:
         tsvector_computed,
     )
     from ._retriever import Dense, Hybrid, Search, Sparse, VectorStorage
-    from ._sql import Prepared, StorageScope, Unscoped
+    from ._sql import Prepared, SQLReader, SQLWriter, StorageScope, Unscoped
     from ._sqlite_vec import SQLiteVec, SQLiteVecRetriever, enable_sqlite_vec
     from ._zvec import Zvec, ZvecHandle, ZvecRetriever
 
@@ -102,6 +104,8 @@ __all__ = [
     "Pgvector",
     "PgvectorRetriever",
     "Prepared",
+    "SQLReader",
+    "SQLWriter",
     "SQLiteVec",
     "SQLiteVecRetriever",
     "Search",
@@ -140,6 +144,8 @@ if not TYPE_CHECKING:
             "Sparse": "._retriever",
             "VectorStorage": "._retriever",
             "Prepared": "._sql",
+            "SQLReader": "._sql",
+            "SQLWriter": "._sql",
             "StorageScope": "._sql",
             "Unscoped": "._sql",
             "SQLiteVec": "._sqlite_vec",

@@ -48,7 +48,9 @@ Wildcard imports load every public name in the package and may require additiona
 - `cbrkit.reuse`, `cbrkit.revise`: Adapting and scoring retrieved cases, assessing and repairing solutions.
 - `cbrkit.retain`, `cbrkit.maintain`: Storing accepted solutions and maintaining the whole case base, planned as typed `Changes` with reasons that `cbrkit.model.apply` and `cbrkit.model.replan` write to a storage.
 - `cbrkit.cycle`: Runs any sequence of retrievers, reusers, and revisers on one async engine.
-- `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, pgvector, sqlite-vec, zvec), the SQL ones with a required `scope` of the rows they reach, which `narrow` restricts further and `Unscoped.TABLE` lifts for an indexer.
+- `cbrkit.indexable`: Storages for persistent indexes and retained cases (in memory, pgvector, sqlite-vec, zvec), the SQL ones with a required `scope` of the rows they reach.
+  The host keeps the backend and grants `reader(scope=...)` for queries or `writer(scope=...)` for changes.
+  Both views bind `retriever(search=..., limit=...)` to the same rows as key lookups, and `narrow` intersects scopes.
 - `cbrkit.spec`: Declarative, serializable specifications of the measure and the phases of a case base, inferred by heuristics and refined by a language model.
 - `cbrkit.system`: A CBR system built from a specification, its operations as typed functions for agents, served over REST and MCP, which parse keys once into the `key_type` (`int`, `str`, or `UUID`) that every storage declares.
 - `cbrkit.eval`: Retrieval metrics such as precision, recall, and nDCG as typed objects.
@@ -223,6 +225,9 @@ cbrkit serve data/cars-1k.csv --insecure --no-mcp   # without a token and withou
 CBRKIT_TOKEN=secret cbrkit serve data/cars-1k.csv --host 0.0.0.0 --allowed-host cbr.example.com
 cbrkit mcp data/cars-1k.csv                         # MCP over stdio for local agents
 ```
+
+For SQL tables owned by the host, pass `storage.reader(scope=predicate)` to readers and `storage.writer(scope=predicate)` to writers.
+Search, lookup and replacement use the same scope, and narrowing it can only remove rows.
 
 Requests only carry cases, queries, keys and numbers, never paths or code, and every change of the case base is planned on the server from the sidecar.
 `cbrkit infer` adds a `retain` section for formats that can be exported.

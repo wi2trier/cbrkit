@@ -19,9 +19,9 @@ from .._util import identity
 from ..errors import Refused
 from ..helpers import dist2sim
 from ..sim.embed.metrics import Cosine, Dot, Euclidean
-from ..typing import Casebase, NumpyArray
+from ..typing import Casebase, CbrFunc, NumpyArray
 from ._common import VectorMetric
-from ._retriever import has_dense, has_sparse
+from ._retriever import Search, has_dense, has_sparse
 from ._sql import Prepared, SQLStorage, fingerprint_matches, fingerprint_text
 from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
@@ -349,6 +349,12 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
             ]
 
         await self._upsert(conn, rows)
+
+    @override
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> CbrFunc[K, str]:
+        return PgvectorRetriever(storage=self, search=search, limit=limit)
 
     @override
     def _insert(self) -> postgresql.Insert:
