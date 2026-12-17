@@ -1,14 +1,13 @@
 import math
 from collections.abc import Callable, Mapping
-from typing import Literal
 
 from .._util import sim_map2ranking
 from ..typing import Float
-from ._types import QueryCaseMatrix
+from ._types import QueryCaseMatrix, RoundMode
 
 __all__ = ["similarities_to_qrels"]
 
-_ROUNDERS: Mapping[str, Callable[[float], int]] = {
+_ROUNDERS: Mapping[RoundMode, Callable[[float], int]] = {
     "floor": math.floor,
     "ceil": math.ceil,
     "nearest": lambda value: math.floor(value + 0.5),
@@ -19,7 +18,7 @@ def similarities_to_qrels[Q, C, S: Float](
     similarities: QueryCaseMatrix[Q, C, S],
     max_qrel: int | None = None,
     min_qrel: int = 1,
-    round_mode: Literal["floor", "ceil", "nearest"] = "nearest",
+    round_mode: RoundMode = "nearest",
     auto_scale: bool = True,
 ) -> QueryCaseMatrix[Q, C, int]:
     """Convert float similarity scores to integer relevance judgments.

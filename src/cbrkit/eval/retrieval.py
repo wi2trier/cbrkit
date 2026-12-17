@@ -1,13 +1,13 @@
 import statistics
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any
 
 from ..model import QueryResult
 from ..typing import EvalMetricFunc, Float
 from ._compute import compute
 from ._metrics import DEFAULT_METRICS
 from ._qrels import similarities_to_qrels
-from ._types import QueryCaseMatrix
+from ._types import QueryCaseMatrix, RoundMode
 
 __all__ = ["evaluate", "to_qrels"]
 
@@ -39,7 +39,7 @@ def to_qrels[Q, C, S: Float](
     results: Mapping[Q, QueryResult[C, Any, S]],
     max_qrel: int | None = None,
     min_qrel: int = 1,
-    round_mode: Literal["floor", "ceil", "nearest"] = "nearest",
+    round_mode: RoundMode = "nearest",
     auto_scale: bool = True,
 ) -> QueryCaseMatrix[Q, C, int]:
     """Convert the similarities of the results of a cycle to integer relevance judgments, see `similarities_to_qrels`.

@@ -31,6 +31,8 @@ from ._sql import (
 )
 from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
+_VectorType = Literal["float32", "int8"]
+
 type SQLiteVecMetric = Cosine | Euclidean | Manhattan
 """Vector metric of a sqlite-vec index, one of `cbrkit.sim.embed.metrics.VECTOR_METRICS`."""
 
@@ -59,7 +61,7 @@ class _SQLiteVecType:
     """Wraps the parameter, e.g. `vec_f32(param)`."""
 
 
-_SQLITE_VEC_TYPES: Mapping[Literal["float32", "int8"], _SQLiteVecType] = {
+_SQLITE_VEC_TYPES: Mapping[_VectorType, _SQLiteVecType] = {
     "float32": _SQLiteVecType("float", sa.func.vec_f32),
     "int8": _SQLiteVecType(
         "int8",
@@ -206,7 +208,7 @@ class SQLiteVec[K: Hashable, V = str](SQLStorage[K, V]):
             `"porter unicode61"`), `None` uses the FTS5 default.
     """
 
-    vector_type: Literal["float32", "int8"] = "float32"
+    vector_type: _VectorType = "float32"
     metric: SQLiteVecMetric = field(default_factory=Cosine)
     fts_tokenizer: str | None = None
     _serialize_writes: ClassVar[bool] = True

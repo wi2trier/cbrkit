@@ -25,11 +25,13 @@ from ._retriever import Search, has_dense, has_sparse
 from ._sql import Prepared, SQLStorage, fingerprint_matches, fingerprint_text
 from ._sqlalchemy_retriever import SQLAlchemyVectorRetriever
 
+_VectorType = Literal["float32", "halfvec"]
+
 # vector_type -> (HNSW opclass prefix, SQLAlchemy column type).  Both
 # float32 (`vector`) and half-precision (`halfvec`, ~2x smaller) share the
 # same distance comparator methods, so only the column type and opclass
 # prefix differ.
-_PG_VECTOR_TYPES: Mapping[Literal["float32", "halfvec"], tuple[str, Any]] = {
+_PG_VECTOR_TYPES: Mapping[_VectorType, tuple[str, Any]] = {
     "float32": ("vector", PGVECTOR),
     "halfvec": ("halfvec", HALFVEC),
 }
@@ -190,7 +192,7 @@ class Pgvector[K: Hashable, V = str](SQLStorage[K, V]):
     """
 
     tsvector_column: str = "_tsvec"
-    vector_type: Literal["float32", "halfvec"] = "float32"
+    vector_type: _VectorType = "float32"
     tsvector_config: tuple[str, ...] = ("simple",)
     metric: VectorMetric = field(default_factory=Cosine)
 

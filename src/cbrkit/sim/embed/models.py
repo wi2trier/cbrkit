@@ -5,9 +5,10 @@ once per process for every instance on the same device, until `release` drops th
 """
 
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any
 
 from ..._shared.loader import Loader
+from .core import InputType
 
 __all__ = [
     "MODELS",
@@ -63,7 +64,7 @@ def encode[M](
     factory: Callable[..., M],
     model: M | str,
     device: str | None,
-    input_type: Literal["query", "document"],
+    input_type: InputType,
     texts: list[str],
     /,
     **kwargs: Any,

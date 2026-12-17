@@ -37,7 +37,7 @@ from ._compute import compute, compute_score_metrics
 from ._metrics import DEFAULT_METRICS, Metric, MetricName, generate_metrics
 from ._qrels import similarities_to_qrels
 from ._query_metrics import concordances
-from ._types import QueryCaseMatrix
+from ._types import QueryCaseMatrix, RoundMode
 from .retrieval import evaluate, to_qrels
 
 __all__ = [
@@ -45,6 +45,7 @@ __all__ = [
     "Metric",
     "MetricName",
     "QueryCaseMatrix",
+    "RoundMode",
     "compute",
     "compute_score_metrics",
     "concordances",

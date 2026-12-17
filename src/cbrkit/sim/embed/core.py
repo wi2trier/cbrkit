@@ -36,6 +36,9 @@ from ...typing import (
 )
 from .metrics import VECTOR_METRICS
 
+InputType = Literal["query", "document"]
+"""Which side of an asymmetric embedding model receives the text."""
+
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Asymmetric:
@@ -52,7 +55,7 @@ class Asymmetric:
         document_prefix: Prepended to every document, such as `"passage: "` for e5 models.
     """
 
-    input_type: Literal["query", "document"] = "document"
+    input_type: InputType = "document"
     query_prefix: str = ""
     document_prefix: str = ""
 
@@ -396,6 +399,7 @@ __all__ = [
     "Embedder",
     "Embedding",
     "EmbeddingCache",
+    "InputType",
     "Keyed",
     "Scratch",
     "embed_pairs",
