@@ -46,6 +46,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import (
     Any,
+    Literal,
     NamedTuple,
     Protocol,
     SupportsFloat,
@@ -75,6 +76,7 @@ __all__ = [
     "ColumnSimFunc",
     "ConversionFunc",
     "Edit",
+    "Effect",
     "EmbeddingFunc",
     "EvalMetricFunc",
     "Explainable",
@@ -570,6 +572,10 @@ class StorageSearch(Protocol):
 def searches_storage[K, V, S: Float](retriever: CbrFunc[K, V, S]) -> bool:
     """Whether a system can pass `Unbounded` and fetch just the hits of the retriever."""
     return isinstance(retriever, StorageSearch) and retriever.searches_storage
+
+
+type Effect = Literal["read", "write"]
+"""The access an operation needs on the case base."""
 
 
 class Index[K, V](Protocol):

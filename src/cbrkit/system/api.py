@@ -115,7 +115,7 @@ def _endpoint[K, V](
 
     # A read-only request that needs no argument may come without a body, like on the command line.
     # Others need a JSON body, whose content type a browser only sends cross-site after a preflight.
-    optional = operation.read_only and not any(
+    optional = operation.effect == "read" and not any(
         field.is_required() for field in operation.request.model_fields.values()
     )
     parameter = inspect.Parameter(
@@ -145,7 +145,7 @@ def _router[K, V](system: System[K, V]) -> APIRouter:
             operation_id=operation.name,
             summary=operation.summary,
             description=operation.description,
-            tags=["read" if operation.read_only else "write"],
+            tags=[operation.effect],
         )
 
     return routes

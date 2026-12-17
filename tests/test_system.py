@@ -296,7 +296,7 @@ def test_describe_lists_the_attributes_with_their_values_and_ranges():
     assert attributes["price"].weight == 1
     assert attributes["fuel"].values == ["diesel", "petrol"]
     assert attributes["price"].bounds == (1.0, 2.0)
-    assert describe.read_only
+    assert describe.effect == "read"
 
 
 def test_queries_leave_out_blank_attributes_and_refuse_unknown_or_empty_ones():
@@ -364,7 +364,7 @@ def test_the_cycle_retains_what_reuse_proposes(reuse: bool):
     stored = asyncio.run(storage.get_index())
     explanation = outcome.hits[0].explanation
 
-    assert cycle.read_only is not reuse
+    assert cycle.effect == ("write" if reuse else "read")
     # Reuse proposes one solution, the best adapted case.
     assert [hit.key for hit in outcome.hits] == ([1] if reuse else [1, 0])
     assert explanation is not None and set(explanation.attributes) == {"price", "fuel"}

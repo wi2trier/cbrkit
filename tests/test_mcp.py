@@ -119,6 +119,6 @@ def test_an_enforced_dry_run_leaves_every_operation_read_only():
     system = System.from_config(config, cbrkit.indexable.InMemory(CASES, key_type=int))
 
     assert all(
-        operation.read_only and not operation.destructive
+        operation.effect == "read" and not operation.destructive
         for operation in operations(system)
     )

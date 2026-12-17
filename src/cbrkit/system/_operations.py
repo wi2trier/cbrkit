@@ -10,7 +10,7 @@ of the cases derived from the specification, the bounds of `limit`, and the outc
 such as `RetrieveOutcome`, so the frameworks that read signatures accept the functions as they are:
 FastMCP `Tool.from_function` or pydantic-ai `FunctionToolset`.
 An `Operation` is an explicit record of that function with its `definition`, `request` and `returns` models,
-and the flags `read_only` and `destructive` that mark the operations that write the case base
+and the effect and the flag `destructive` that mark the operations that write the case base
 and those that may replace or remove stored cases, both unless the limits of the system enforce a dry run.
 `request` is the argument model shared by execution and planning.
 `tool_signature` adapts a signature for a host, including one that resolves its system on each call.
@@ -23,8 +23,8 @@ Example:
     >>> cases = {0: {"price": 10.0}, 1: {"price": 20.0}}
     >>> system = System.from_config(infer(cases, Source(format="json")), InMemory(cases, key_type=int))
     >>> describe, retrieve = operations(system)[:2]
-    >>> describe.name, retrieve.name, retrieve.read_only, retrieve.destructive
-    ('describe', 'retrieve', True, False)
+    >>> describe.name, retrieve.name, retrieve.effect, retrieve.destructive
+    ('describe', 'retrieve', 'read', False)
     >>> [attribute.name for attribute in asyncio.run(describe.run({})).attributes]
     ['price']
     >>> [hit.key for hit in asyncio.run(retrieve.run({"query": {"price": 18.0}, "limit": 1})).hits]
@@ -46,7 +46,7 @@ from ..errors import Refused
 from ..maintain import Maintainer
 from ..retain import Retainer
 from ..spec._cases import model_from_measure
-from ..typing import Float, PairFunc
+from ..typing import Effect, Float, PairFunc
 from ._describe import Description
 from .core import Outcome, Plan, System
 
@@ -121,9 +121,9 @@ class Definition:
         return self.method.__name__
 
     @property
-    def writes(self) -> bool:
-        """Whether the operation may write the case base."""
-        return self.planner is not None
+    def effect(self) -> Effect:
+        """The strongest effect before binding to a system and its limits."""
+        return "write" if self.planner is not None else "read"
 
     @property
     def reviewed(self) -> bool:
@@ -191,7 +191,7 @@ class Definition:
             system=system,
             signature=signature,
             request=request,
-            read_only=read_only,
+            effect="read" if read_only else "write",
             destructive=not read_only and planner is not None and planner.destructive,
         )
 
@@ -247,7 +247,7 @@ class Operation[K, V]:
         system: The system that runs the operation.
         signature: The parameters and return annotation for tools generated from the operation.
         request: The model of the arguments, which rejects unknown ones, named after the operation, such as `RetrieveRequest`.
-        read_only: Whether the operation leaves the case base unchanged, which a dry run that the limits of the system enforce does.
+        effect: Whether the operation reads or writes the case base. Enforced dry runs only read.
         destructive: Whether the operation may replace or remove stored cases,
             see `cbrkit.retain.Retainer.destructive` and `cbrkit.maintain.Maintainer.destructive`.
     """
@@ -256,7 +256,7 @@ class Operation[K, V]:
     system: System[K, V]
     signature: inspect.Signature
     request: type[BaseModel]
-    read_only: bool
+    effect: Effect
     destructive: bool
 
     @property

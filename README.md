@@ -226,6 +226,8 @@ CBRKIT_TOKEN=secret cbrkit serve data/cars-1k.csv --host 0.0.0.0 --allowed-host 
 cbrkit mcp data/cars-1k.csv                         # MCP over stdio for local agents
 ```
 
+An operation declares its `effect`, either `read` or `write`.
+An enforced dry run only reads.
 For SQL tables owned by the host, pass `storage.reader(scope=predicate)` to readers and `storage.writer(scope=predicate)` to writers.
 Search, lookup and replacement use the same scope, and narrowing it can only remove rows.
 

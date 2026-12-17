@@ -75,9 +75,9 @@ def server[K, V](system: System[K, V], *, public: bool = False) -> FastMCP:
         _OperationTool.from_function(
             operation.function,
             annotations=ToolAnnotations(
-                read_only_hint=operation.read_only,
+                read_only_hint=operation.effect == "read",
                 destructive_hint=operation.destructive,
-                idempotent_hint=operation.read_only,
+                idempotent_hint=operation.effect == "read",
                 open_world_hint=False,
             ),
         )
